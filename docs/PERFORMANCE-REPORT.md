@@ -82,11 +82,10 @@ Connect is client-to-listener for transparent groups; upstream probe/fallback
 time is folded into TTFB. TLS handshake is the self-signed TLS origin
 handshake on the proxied stream (mock local origin). The daemon's own latency
 histograms in the post-stress stats also expose `direct_connect_latency`,
-histograms in the post-stress stats also expose `direct_connect_latency`,
 `fallback_connect_latency`, `tls_handshake_latency`, `ttfb_latency` and
 `relay_duration_latency` with bucket bounds and sums for ongoing monitoring.
 
-The median is taken across three repeated measurement runs per group in sequence; latency percentiles (p50/p95/p99) are computed over 90 samples per group (30 samples × 3 repeats), and bulk/conn-run values are medians of the three repeats. Every group ran against the same local veth/loopback topology on a shared 6-core/15 GB host; absolute numbers are not internet performance. Note on latency field semantics: the daemon histogram `tls_handshake_latency` measures session start to first server byte for TLS sessions (the same instant as TLS TTFB on the direct path), not pure TLS handshake completion; the TLS handshake columns above are client-measured TLS handshake duration. Performance measurements were not rerun in review round 3 because only firewall/e2e/docs changed; the committed artifact is unchanged.
+The median is taken across three repeated measurement runs per group in sequence; latency percentiles (p50/p95/p99) are computed over 90 samples per group (30 samples × 3 repeats), and bulk/conn-run values are medians of the three repeats. Every group ran against the same local veth/loopback topology on a shared 6-core/15 GB host; absolute numbers are not internet performance. Note on latency field semantics: the daemon histogram `tls_handshake_latency` measures session start to first server byte for TLS sessions (the same instant as TLS TTFB on the direct path), not pure TLS handshake completion; the TLS handshake columns above are client-measured TLS handshake duration. Performance measurements were not rerun in review rounds 3 or 4 because only firewall/e2e harness/docs changes landed; the committed artifact is unchanged.
 
 ## 3. Bulk throughput (1 MiB echo payload)
 

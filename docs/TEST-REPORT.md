@@ -2,8 +2,10 @@
 
 All commands run in the worktree with `RUSTC_WRAPPER=$HOME/.local/bin/sccache`
 (rustc 1.103.0-nightly). Final gate summaries are kept in
-`experiments/evidence/gates-stage1-fix.log`; e2e and perf outputs are in
-`experiments/evidence/e2e-stage1-fix.log` and
+`experiments/evidence/gates-stage1-fix.log`; e2e, stability, negative-proof
+and perf outputs are in `experiments/evidence/e2e-stage1-fix.log`,
+`experiments/evidence/e2e-stability.log`,
+`experiments/evidence/e2e-negative-proxy-exclusion.log` and
 `experiments/evidence/perf-results-stage1.json`.
 
 ## 1. Quality gates
@@ -16,7 +18,9 @@ All commands run in the worktree with `RUSTC_WRAPPER=$HOME/.local/bin/sccache`
 | Tests (release) | `cargo test --workspace --release` | PASS | same 119 tests; 0 failed |
 | Release build | `cargo build --workspace --release` | PASS | exit 0; `target/release/shadowpass`, `target/release/sp-mock` |
 | Dependencies unused | `cargo machete` | SKIP | `error: no such command: machete`; tool is not installed on this host and is not claimed as passed |
-| Netns e2e (release) | `bash scripts/e2e-netns.sh` | PASS | exit 0; `E2E SUMMARY: PASS=18 FAIL=0 SKIP_OPTIONAL=2` (16 cases + SIGTERM table cleanup + control-socket cleanup) |
+| Netns e2e (release) | `bash scripts/e2e-netns.sh` | PASS | exit 0; `E2E SUMMARY: PASS=19 FAIL=0 SKIP_OPTIONAL=2` (17 cases + SIGTERM table cleanup + control-socket cleanup) |
+| Netns e2e stability (release) | 5 consecutive `bash scripts/e2e-netns.sh` runs | PASS (5/5) | every run RC 0 with `E2E SUMMARY: PASS=19 FAIL=0 SKIP_OPTIONAL=2`; summary and per-run logs in `experiments/evidence/e2e-stability.log` |
+| Proxy outbound exclusion negative proof | `SP_E2E_NEGATIVE_PROXY_EXCLUDE=1 bash scripts/e2e-netns.sh` | PASS (bounded negative) | with proxy deliberately running as uid 0 (exclusion removed), one request yields `NEGATIVE-PROOF: proxy_uid=0 no_exclude_match accepted_delta=2 curl_rc=0 body=PROXY_TARGET_OK`, proving case 17's `accepted_delta==1` assertion detects re-capture; no storm due bounded single request; log `experiments/evidence/e2e-negative-proxy-exclusion.log` |
 | Performance run (release) | `bash scripts/perf-netns.sh --repeats 3 --latency-samples 30 --bulk-seconds 1.0 --conn-seconds 1.0 --concurrency 1,10,100,500` | PASS (measurement; target analysis in PERFORMANCE-REPORT) | exit 0; all groups `verify=True`; results committed at `experiments/evidence/perf-results-stage1.json` |
 | Optional Mihomo coexistence | `scripts/e2e-netns.sh` | SKIP | `mihomo not installed (optional per handoff)` |
 | UID exclusion live test | `scripts/e2e-netns.sh` case 16 | PASS | maps a second UID (1000) from the user's `/etc/subuid` range with `unshare --user --map-users` + `setpriv`; excluded-UID real traffic bypasses daemon (accepted delta 0, origin OK), root control traffic is captured; conditionally SKIPs only with real environment reason if subuid/`setpriv`/`--map-users` is unavailable |
@@ -47,17 +51,25 @@ PASS 13 concurrency-close-halfclose-no-leak
 PASS 14 duplicate-start-reload-restart
 PASS 15 owned-priority-drift-refused-remove-install
 PASS 16 uid-exclusion-real-traffic
+PASS 17 fallback-proxy-outbound-not-recaptured
 PASS cleanup-sigterm-removes-table
 PASS cleanup-removes-control-socket
 SKIP optional-mihomo-coexistence: mihomo not installed (optional per handoff)
 SKIP optional-cgroup-exclusion: cgroup exclusion is not implemented in this MVP (skuid and SO_MARK only)
-E2E SUMMARY: PASS=18 FAIL=0 SKIP_OPTIONAL=2
+E2E SUMMARY: PASS=19 FAIL=0 SKIP_OPTIONAL=2
 ```
+
+Case 13 flake root cause and harness fixes (review round 4, blocker B3):
+- Original flake: `scripts/mock_http_origin.py` used `ThreadingHTTPServer` with the default listen backlog of 5. Case 13 sends 12 concurrent direct requests plus 12 concurrent fallback requests to that Python origin, so occasional accept/connect failures made direct requests fail (`curl (52)`, `requests_delta` 9/10/11). The daemon then safely fell back to the mock proxy, whose outbound socket to `198.51.100.10:18080` had no UID/mark exclusion and was re-captured by the same capture rules, producing a recursive CONNECT storm in the mock proxy statistics. Other cases hid this because proxy mappings pointed to uncaptured ports.
+- Harness fix: mock origin server now uses `request_queue_size = 512`, `daemon_threads = true`, `allow_reuse_address = true` (`V4Server`/`V6Server`), so the 12+12 concurrent requests complete 12/12 with zero curl failures and strict assertions unchanged.
+- Anti-loop fix/proof: the production model requires the external upstream proxy (e.g. Mihomo) to run under its own UID listed in `firewall.exclude_uids`; the firewall emits `meta skuid 1000 counter return` before capture rules. The mock proxy in e2e now runs as mapped test UID 1000 (same rootless subuid `setpriv` mechanism as case 16), and case 17 routes a fallback request through proxy mapping `198.51.100.30:18091=198.51.100.20:18080` while `198.51.100.30:18091` stays inside the captured CIDR/port set. Assertions require fallback success, daemon accepted delta 1 (client only), direct attempt/connect-failure/fallback attempt/fallback success all delta 1, proxy connect delta 1, target origin requests delta 1, `meta skuid 1000` return counter increasing, and proxy process UID 1000. This proves the proxy outbound connection bypassed capture and did not recurse into the listener.
+- Negative validation: with `SP_E2E_NEGATIVE_PROXY_EXCLUDE=1` the proxy runs as uid 0 (no exclusion match); one bounded request to the same target returns `PROXY_TARGET_OK` but daemon `accepted` delta is 2 (recaptured outbound), which would fail case 17's strict `accepted_delta == 1` assertion. `experiments/evidence/e2e-negative-proxy-exclusion.log` records the output; no storm is created because only one request is sent and timeout is bounded.
+- Stability: five consecutive release runs all returned `E2E SUMMARY: PASS=19 FAIL=0 SKIP_OPTIONAL=2`; logs and summary are saved in `experiments/evidence/e2e-stability.log`. Optional skips remain Mihomo coexistence (not installed) and cgroup exclusion (not implemented); proxy UID mapping skips conditionally with a real reason only when the second-UID mapping is unavailable.
 
 The netns script re-executes itself under a rootless user+network namespace:
 when `/etc/subuid` has a range for the user, `setpriv` exists and
 `unshare --user --map-users=0:<uid>:1 --map-users=1000:<subuid>:1 --net` works,
-it maps a second UID `1000` (case 16); otherwise it falls back to
+it maps a second UID `1000` for excluded-UID traffic (case 16) and for the mock proxy process itself (case 17); otherwise it falls back to
 `unshare -Urn` and records a real environment SKIP reason. It creates/destroys its own peer netns, veth pair, mock servers,
 processes and nftables tables under `trap` cleanup. It does not modify the
 host network namespace, host routing/nftables/Mihomo config; after the run
@@ -94,7 +106,7 @@ snapshot JSON field presence/round-trip. `tls_handshake_latency` measures
 session start to first server byte for TLS sessions (not pure TLS protocol
 handshake completion); it shares the first-server-byte instant with TLS TTFB.
 
-## 3. Netns end-to-end stage matrix (16 cases + cleanup + optional skips)
+## 3. Netns end-to-end stage matrix (17 cases + cleanup + optional skips)
 
 Release `target/release/shadowpass` and `target/release/sp-mock`, real `curl`
 without `--proxy`, Python mock origins, rootless `unshare -Urn` with veth
@@ -114,14 +126,15 @@ between root netns (client/daemon/mock proxy) and peer netns (origins).
 | 10 | Failure cache TTL expiry re-probes | PASS | Cache hit skips direct within TTL; after TTL expiry next session attempts direct again then fallback. |
 | 11 | IPv4 and IPv6 | PASS | IPv4 and IPv6 (`[2001:db8:1::10]` / `[2001:db8:1::20]`) direct and fallback paths; original-destination extraction; bracketed authority. |
 | 12 | Bypass rules (real traffic + counters) | PASS | Real traffic: loopback origin `127.0.0.1:18080` and private origin `10.0.0.1:18080` (capture_cidrs explicitly include `127.0.0.0/8`, `10.0.0.0/8` in this netns) bypass daemon with accepted delta 0 and origin request delta 1. Excluded CIDR `198.51.100.99:18080` and excluded port `198.51.100.10:18084` bypass with origin body OK. Self-listener `127.0.0.1:17890` connection is accepted by listener, then rejected as non-redirected (accepted delta 1, non_redirected delta 1, direct attempts delta 0, proxy delta 0 — no recursion). Fallback listener `127.0.0.1:17891` traffic accepted delta 0 and proxy CONNECT delta 0. Nft rules show `meta mark 0x00005350 ... return`, skuid/write returns, loopback/private/default exclusions and capture. |
-| 13 | Concurrency, close, half-close, upstream EOF, no leak/hang | PASS | 12 concurrent direct + 12 concurrent fallback sessions completed; active connections returned 0; origin/proxy counts and byte counters exact; half-close echo and abrupt client close handled; upstream-active EOF/RST client test (18083) leaves active_connections delta 0 after EOF cleanup. |
+| 13 | Concurrency, close, half-close, upstream EOF, no leak/hang | PASS (stable after harness fix) | 12 concurrent direct + 12 concurrent fallback sessions completed 12/12; active connections returned 0; origin/proxy counts and byte counters exact; half-close echo and abrupt client close handled; upstream-active EOF/RST client test (18083) leaves active_connections delta 0 after EOF cleanup. Previously flaked because the Python mock origin backlog was 5 and recaptured fallback-proxy outbound caused recursive CONNECT storm; fixed by `request_queue_size = 512` in `scripts/mock_http_origin.py` and proxy UID exclusion; 5/5 consecutive release runs pass. |
 | 14 | Duplicate start / reload / restart safety | PASS | Same-config second daemon exits nonzero (explicitly rejects rc=124 timeout and rc=0) with stderr matching `another shadowpass instance|control socket lock`; first daemon keeps running; first daemon's table remains healthy and captured curl returns DIRECT_OK. `shadowpass firewall install` reload succeeds leaving table + traffic working; SIGTERM removes table; restart re-installs table and captured traffic works again. |
 | 15 | Owned table priority drift refused on remove and reinstall | PASS | CLI installs `shadowpass_drift` (priority -100), test deletes it and re-applies the returned script with chain priority rewritten to -99 via real nft. `firewall remove` exits nonzero with `priority is`/`expected` diagnostic, table remains with identical nft JSON hash; `firewall install` also exits nonzero with diagnostic, table remains hash-identical and is not overwritten back to -100; no control socket/lock touched. |
 | 16 | UID exclusion real traffic (second mapped UID) | PASS | User namespace maps host uid 0 and mapped test uid 1000 from `/etc/subuid`; `exclude_uids = [1000]` emits `meta skuid 1000 ... return`. `setpriv --reuid=1000` curl to captured direct target succeeds directly (`DIRECT_OK`) with daemon `accepted` delta 0 and origin requests +1 (bypass proves exclusion; control flow would be intercepted). Root control curl is captured (accepted +1, origin requests +1) and returns `DIRECT_OK`, proving the case has detection power. |
+| 17 | Fallback proxy outbound is not re-captured (UID exclusion) | PASS | Mock proxy runs as mapped test UID 1000; it receives CONNECT for captured target `198.51.100.30:18091` (mapped to `198.51.100.20:18080`) after direct connect failure. Proxy outbound socket matches `meta skuid 1000 counter return` before capture rules; assertions: body `PROXY_TARGET_OK`, daemon accepted delta 1 (client only), direct attempts/connect failures/fallback attempts/fallback successes each delta 1, proxy CONNECT total +1 and target count +1, target origin HTTP requests +1, skuid return counter increases, proxy process UID 1000. Negative proof with `SP_E2E_NEGATIVE_PROXY_EXCLUDE=1` gives accepted delta 2 (re-captured) and would fail case 17, showing detection power without a storm. |
 | — | SIGTERM cleanup removes only own table | PASS | Stopping daemon removes `inet shadowpass` (ownership/structure validated); other table `shadowpass2` not touched; isolated netns is destroyed by trap. |
 | — | Control socket cleanup | PASS | `/run/...` control socket removed on graceful shutdown; lock/control tests cover bad socket path. |
 | — | Optional Mihomo coexistence | SKIP | Mihomo is not installed on this host; not verified live and explicitly marked unverified. |
-| — | Optional live UID exclusion | PASS | Real mapped second-UID traffic ran in case 16 (excluded UID bypass, root control captured); conditional SKIP only if subuid/setpriv/`--map-users` unavailable. |
+| — | Optional live UID / proxy UID exclusion | PASS | Real mapped second-UID traffic ran in case 16 (excluded UID bypass, root control captured) and the mock proxy itself runs as mapped UID 1000 in case 17 (its outbound captured-target connection bypasses capture). Conditional SKIP only if subuid/setpriv/`--map-users` unavailable (prints `optional-uid-exclusion`/`optional-proxy-uid-exclusion` with real reason). |
 | — | Optional cgroup exclusion | SKIP | cgroup exclusion not implemented in stage 1 (traffic bypass uses skuid/mark only); not claimed. Two optional skips total (Mihomo absent, cgroup unimplemented); UID runs live. |
 
 Config generated per run; all processes, peer netns, veth, tables, mock files
@@ -140,6 +153,7 @@ nftables/Mihomo unchanged.
 | Session state machine and safe replay rules, latency recording, dead code removed | PASS | 10 session tests + 13 integration tests (incl. latency counts) + e2e cases 3–8 |
 | Direct/HTTP CONNECT connectors, timeouts, status handling, auth unsupported | PASS | 12 upstream tests + integration + e2e cases 3/9 |
 | Relay correctness/backpressure/half-close/idle/shutdown + first-byte metric + upstream EOF cleanup | PASS | 6 relay tests + integration concurrency + e2e case 13 upstream EOF |
+| Anti-loop: daemon SO_MARK + nft return, external proxy UID exclusion for captured targets | PASS | Ruleset unit tests + e2e case 12 (self/fallback listeners, excluded CIDR/port) + e2e case 17 (proxy running as excluded UID connects to a captured target after fallback without re-capture; accepted delta 1, proxy only 1 CONNECT) + bounded negative proof (`accepted_delta=2` without UID exclusion). Mihomo live coexistence still unverified (not installed); production prerequisite documented. |
 | Failure cache TTL/capacity/concurrency | PASS | 10 cache tests + integration TTL test + e2e case 10 |
 | Observability counters/latency histograms/redaction; stats JSON matches fields | PASS | 8 observability tests; snapshot includes five latency histograms and no removed dead fields; latency counts asserted in integration; `tls_handshake_latency` documented as session start to first server byte (TLS TTFB instant), not pure handshake completion |
 | Control socket sync bind/errors/permissions + single-instance lock | PASS | `tests/cli_firewall.rs` bad socket path fails fast with ERROR log; duplicate daemon rejected while first stays healthy; socket mode 0600, parent dir 0750; successful shutdown logs task exit and removes socket |

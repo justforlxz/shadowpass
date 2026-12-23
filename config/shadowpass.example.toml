@@ -30,6 +30,12 @@ capture_protocols = ["tcp"]
 # transparently proxy.
 capture_ports = [18080, 18444]
 capture_cidrs = []
+# Production prerequisite for an external upstream proxy (e.g. Mihomo):
+# run the proxy under its own UID and list that UID here so proxy outbound
+# node connections emit `meta skuid <proxy_uid> counter return` before capture
+# rules and are never redirected back into shadowpass's listener. SO_MARK only
+# tags shadowpass's own sockets. Verify with `shadowpass firewall check` and
+# `nft list chain inet shadowpass output`. Test/e2e uses UID 1000.
 exclude_uids = []
 exclude_cidrs = []
 exclude_ports = []

@@ -1,106 +1,104 @@
-== fmt ==
-FMT_RC=0
-== clippy ==
-    Checking shadowpass v0.1.0 (<home>/orca/workspaces/shadowpass/shadowpass-phase0)
-    Finished `dev` profile [unoptimized + partial debuginfo] target(s) in 0.97s
-CLIPPY_RC=0
-== test debug ==
-   Compiling shadowpass v0.1.0 (<home>/orca/workspaces/shadowpass/shadowpass-phase0)
-    Finished `test` profile [unoptimized + partial debuginfo] target(s) in 2.12s
+===== fmt: cargo fmt --all -- --check =====
+RC=0
+===== clippy: cargo clippy --workspace --all-targets --all-features -- -D warnings =====
+    Finished `dev` profile [unoptimized + partial debuginfo] target(s) in 0.17s
+RC=0
+===== test-debug: cargo test --workspace =====
+    Finished `test` profile [unoptimized + partial debuginfo] target(s) in 0.10s
      Running unittests src/lib.rs (target/debug/build/shadowpass/289dc806e4506e9e/out/shadowpass-289dc806e4506e9e)
 
 running 102 tests
-test cache::tests::clear_and_remove ... ok
-test cache::tests::expired_lookup_removes_and_counts ... ok
-test cache::tests::lookup_miss_then_hit ... ok
 test cache::tests::evicts_lru_when_full ... ok
+test cache::tests::expired_lookup_removes_and_counts ... ok
+test cache::tests::ipv6_and_ipv4_targets_are_distinct_keys ... ok
+test cache::tests::clear_and_remove ... ok
+test cache::tests::lookup_miss_then_hit ... ok
 test cache::tests::re_record_updates_kind_and_ttl ... ok
-test cache::tests::reset_and_timeout_ttls_are_distinct ... ok
 test cache::tests::snapshot_sorted_and_remaining_ms ... ok
 test cache::tests::success_clears_entry ... ok
 test cache::tests::white_box_purge_on_record ... ok
-test cache::tests::ipv6_and_ipv4_targets_are_distinct_keys ... ok
+test cache::tests::reset_and_timeout_ttls_are_distinct ... ok
 test cli::tests::config_summary_is_printable_json ... ok
 test config::tests::defaults_fill_missing_optional_sections ... ok
-test config::tests::parses_valid_example ... ok
-test config::tests::priority_text_roundtrip ... ok
 test cli::tests::parses_required_cli_commands ... ok
-test config::tests::rejects_missing_required_fields ... ok
+test config::tests::parses_valid_example ... ok
 test cli::tests::rejects_unknown_commands_and_bad_paths ... ok
 test config::tests::rejects_bad_priority ... ok
+test config::tests::rejects_missing_required_fields ... ok
+test config::tests::priority_text_roundtrip ... ok
 test config::tests::rejects_bad_table_names_and_capture_rules ... ok
-test config::tests::rejects_bad_upstream_kind_and_auth ... ok
+test firewall::tests::auto_priority_fails_when_no_safe_value ... ok
 test firewall::tests::auto_priority_must_be_earlier_than_mihomo ... ok
-test firewall::tests::auto_priority_prefers_minus_100 ... ok
 test firewall::tests::auto_priority_skips_occupied_and_stays_after_minus_150 ... ok
-test config::tests::rejects_invalid_listener ... ok
+test config::tests::rejects_bad_upstream_kind_and_auth ... ok
+test firewall::tests::auto_priority_prefers_minus_100 ... ok
 test firewall::tests::descriptor_equivalence_accepts_bare_host_addresses_from_nft ... ok
-test firewall::tests::detects_foreign_table_without_comment ... ok
+test config::tests::rejects_invalid_listener ... ok
 test firewall::tests::fixed_priority_validation ... ok
-test config::tests::rejects_port_conflict_between_listener_and_capture ... ok
 test firewall::tests::generated_ruleset_contains_anti_loop_exclusions_and_capture ... ok
 test firewall::tests::generated_ruleset_replace_starts_with_delete_and_scopes_cidrs ... ok
-test firewall::tests::auto_priority_fails_when_no_safe_value ... ok
+test firewall::tests::detects_foreign_table_without_comment ... ok
 test firewall::tests::legacy_output_rules_mark_100_and_mihomo ... ok
-test firewall::tests::lower_bound_tracks_route_chains_and_legacy_nat ... ok
-test firewall::tests::occupied_priorities_and_mihomo ... ok
 test firewall::tests::mihomo_below_dynamic_floor_reports_no_safe_priority ... ok
-test firewall::tests::rejects_bad_json ... ok
-test firewall::tests::owned_table_priority_does_not_block_reinstall ... ok
+test firewall::tests::occupied_priorities_and_mihomo ... ok
+test firewall::tests::lower_bound_tracks_route_chains_and_legacy_nat ... ok
 test firewall::tests::parses_table_comment_and_output_chains ... ok
-test firewall::tests::owned_priority_drift_is_rejected_by_plan_install_and_matching_priority_replaces ... ok
-test observability::tests::active_connections_saturating ... ok
-test mock::tests::parse_authority_handles_ipv4_and_bracketed_ipv6 ... ok
-test firewall::tests::structure_validation_rejects_external_chain_rule_and_priority_drift ... ok
 test config::tests::rejects_timeouts_zero_and_limits ... ok
+test firewall::tests::rejects_bad_json ... ok
+test firewall::tests::owned_priority_drift_is_rejected_by_plan_install_and_matching_priority_replaces ... ok
+test mock::tests::parse_authority_handles_ipv4_and_bracketed_ipv6 ... ok
+test config::tests::rejects_port_conflict_between_listener_and_capture ... ok
+test firewall::tests::owned_table_priority_does_not_block_reinstall ... ok
 test firewall::tests::spec_from_config_matches_config ... ok
-test observability::tests::snapshot_has_all_expected_fields ... ok
+test observability::tests::active_connections_saturating ... ok
 test observability::tests::counters_increment_and_snapshot ... ok
 test observability::tests::latency_histogram_buckets_and_summary ... ok
 test observability::tests::latency_histograms_are_independent ... ok
 test observability::tests::redaction_defaults_off ... ok
+test observability::tests::snapshot_has_all_expected_fields ... ok
+test firewall::tests::structure_validation_rejects_external_chain_rule_and_priority_drift ... ok
 test observability::tests::zero_increment_is_noop ... ok
 test observability::tests::snapshot_roundtrip_serde ... ok
-test platform::linux::tests::parse_rejects_short_or_wrong_family ... ok
-test platform::linux::tests::parse_v4_sockaddr ... ok
-test platform::linux::tests::set_mark_bad_fd_returns_error_not_panic ... ok
-test platform::linux::tests::parse_v6_sockaddr ... ok
 test platform::linux::tests::default_excluded_classes ... ok
 test platform::linux::tests::original_destination_bad_fd_returns_error_not_panic ... ok
+test platform::linux::tests::parse_rejects_short_or_wrong_family ... ok
+test platform::linux::tests::parse_v6_sockaddr ... ok
+test platform::linux::tests::set_mark_bad_fd_returns_error_not_panic ... ok
+test platform::linux::tests::parse_v4_sockaddr ... ok
 test relay::tests::half_close_keeps_reverse_direction_open ... ok
 test relay::tests::upstream_error_reports_direction ... ok
 test session::tests::client_hello_probe_failure_after_trailing_data_sent_is_unsafe ... ok
+test session::tests::bypass_reasons_cover_self_proxy_ports_cidrs ... ok
 test session::tests::client_hello_probe_failure_replays_once_with_kind ... ok
 test session::tests::direct_connect_failure_always_allows_single_fallback ... ok
-test session::tests::direct_probe_failure_before_client_hello_suppressed ... ok
 test session::tests::fallback_flow_reaches_relay_only_after_commit ... ok
-test session::tests::bypass_reasons_cover_self_proxy_ports_cidrs ... ok
+test session::tests::direct_probe_failure_before_client_hello_suppressed ... ok
 test session::tests::legal_and_illegal_transition_table_is_exact ... ok
 test session::tests::non_tls_flush_marks_app_data_and_commits_direct ... ok
+test session::tests::ipv6_self_and_capture_bypass ... ok
 test session::tests::server_first_byte_commit_forbids_fallback_forever ... ok
 test tls::tests::detects_ech_and_unknown_extensions_without_sni ... ok
-test tls::tests::early_data_record_after_client_hello_stays_trailing ... ok
 test tls::tests::glued_client_hello_and_extra_record_yields_prefix ... ok
-test tls::tests::malformed_client_hello_bodies ... ok
+test tls::tests::early_data_record_after_client_hello_stays_trailing ... ok
 test tls::tests::malformed_record_header_cases ... ok
-test tls::tests::parses_single_record_with_sni ... ok
+test tls::tests::malformed_client_hello_bodies ... ok
 test tls::tests::parses_without_sni ... ok
-test tls::tests::partial_stream_never_panics_and_needs_more_or_malformed ... ok
+test tls::tests::parses_single_record_with_sni ... ok
 test tls::tests::plaintext_is_not_tls ... ok
-test tls::tests::record_headers_splits_glued_records_and_stops_on_truncation ... ok
-test session::tests::ipv6_self_and_capture_bypass ... ok
-test tls::tests::sni_extension_rejects_trailing_bytes_after_hostname ... ok
+test tls::tests::partial_stream_never_panics_and_needs_more_or_malformed ... ok
 test tls::tests::sni_ext_length_overflow_is_malformed ... ok
+test tls::tests::record_headers_splits_glued_records_and_stops_on_truncation ... ok
+test tls::tests::sni_extension_rejects_trailing_bytes_after_hostname ... ok
 test tls::tests::truncation_and_overflow_handling ... ok
 test tls::tests::splits_client_hello_across_records_at_every_boundary ... ok
 test transparent::tests::classify_redirect_non_redirect_and_rejected ... ok
 test relay::tests::bidirectional_large_transfer_no_loss ... ok
-test transparent::tests::bind_two_loopback_listeners_and_release_fds ... ok
-test upstream::tests::authority_formats_ipv4_and_ipv6 ... ok
 test transparent::tests::non_redirected_getsockopt_returns_listener_addr ... ok
+test transparent::tests::bind_two_loopback_listeners_and_release_fds ... ok
 test upstream::tests::direct_connect_success_and_refused ... ok
-test upstream::tests::http_connect_407_reports_auth_unsupported ... ok
+test upstream::tests::authority_formats_ipv4_and_ipv6 ... ok
 test relay::tests::backpressure_small_buffers_and_tail_data ... ok
+test upstream::tests::http_connect_407_reports_auth_unsupported ... ok
 test upstream::tests::http_connect_header_overflow ... ok
 test upstream::tests::http_connect_non_200_reports_status ... ok
 test upstream::tests::http_connect_refused_is_connect_failed ... ok
@@ -113,7 +111,7 @@ test relay::tests::idle_timeout_fires_when_no_activity ... ok
 test upstream::tests::direct_connect_timeout ... ok
 test upstream::tests::http_connect_timeout ... ok
 
-test result: ok. 102 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+test result: ok. 102 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
 
      Running unittests src/main.rs (target/debug/build/shadowpass/a5551958f8aa384a/out/shadowpass-a5551958f8aa384a)
 
@@ -130,22 +128,22 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/cli_firewall.rs (target/debug/build/shadowpass/650e1b374d6546d0/out/cli_firewall-650e1b374d6546d0)
 
 running 4 tests
-test firewall_remove_refuses_owned_table_with_external_structure_drift ... ok
 test install_verify_failure_rolls_back_table_and_reports_compound_error ... ok
+test firewall_remove_refuses_owned_table_with_external_structure_drift ... ok
 test bad_control_socket_path_fails_fast_with_error_log ... ok
 test second_daemon_with_same_config_is_rejected_while_first_keeps_running ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
 
      Running tests/integration.rs (target/debug/build/shadowpass/ba4326c70f53bb28/out/integration-ba4326c70f53bb28)
 
 running 13 tests
 test bypass_rules_skip_self_excluded_port_and_cidr ... ok
-test direct_connect_failure_falls_back_via_http_connect ... ok
-test direct_large_payload_is_relayed_without_duplication_or_loss ... ok
 test client_hello_reset_on_direct_falls_back_and_replays_hello_once_without_early_dup ... ok
-test fallback_non_200_status_fails_fast_without_recursion ... ok
 test direct_non_tls_echo_bypasses_proxy_and_relays_once ... ok
+test direct_connect_failure_falls_back_via_http_connect ... ok
+test fallback_non_200_status_fails_fast_without_recursion ... ok
+test direct_large_payload_is_relayed_without_duplication_or_loss ... ok
 test concurrent_fallback_sessions_complete_and_release_connections ... ok
 test non_tls_connect_failure_falls_back_and_sends_app_data_once ... ok
 test ipv6_direct_and_fallback_use_bracketed_authority ... ok
@@ -162,102 +160,101 @@ running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-TEST_DEBUG_RC=0
-== test release ==
-   Compiling shadowpass v0.1.0 (<home>/orca/workspaces/shadowpass/shadowpass-phase0)
-    Finished `release` profile [optimized] target(s) in 48.52s
+RC=0
+===== test-release: cargo test --workspace --release =====
+    Finished `release` profile [optimized] target(s) in 0.08s
      Running unittests src/lib.rs (target/release/build/shadowpass/4b8c437565c5b210/out/shadowpass-4b8c437565c5b210)
 
 running 102 tests
-test cache::tests::ipv6_and_ipv4_targets_are_distinct_keys ... ok
 test cache::tests::evicts_lru_when_full ... ok
+test cache::tests::ipv6_and_ipv4_targets_are_distinct_keys ... ok
+test cache::tests::lookup_miss_then_hit ... ok
 test cache::tests::expired_lookup_removes_and_counts ... ok
 test cache::tests::clear_and_remove ... ok
-test cache::tests::re_record_updates_kind_and_ttl ... ok
-test cache::tests::lookup_miss_then_hit ... ok
 test cache::tests::reset_and_timeout_ttls_are_distinct ... ok
 test cache::tests::snapshot_sorted_and_remaining_ms ... ok
 test cache::tests::success_clears_entry ... ok
 test cache::tests::white_box_purge_on_record ... ok
-test cli::tests::config_summary_is_printable_json ... ok
-test config::tests::defaults_fill_missing_optional_sections ... ok
-test config::tests::priority_text_roundtrip ... ok
-test cli::tests::parses_required_cli_commands ... ok
+test cache::tests::re_record_updates_kind_and_ttl ... ok
 test cli::tests::rejects_unknown_commands_and_bad_paths ... ok
-test config::tests::rejects_bad_priority ... ok
-test config::tests::rejects_bad_table_names_and_capture_rules ... ok
+test config::tests::defaults_fill_missing_optional_sections ... ok
+test cli::tests::config_summary_is_printable_json ... ok
+test cli::tests::parses_required_cli_commands ... ok
 test config::tests::parses_valid_example ... ok
+test config::tests::priority_text_roundtrip ... ok
 test config::tests::rejects_bad_upstream_kind_and_auth ... ok
+test config::tests::rejects_bad_table_names_and_capture_rules ... ok
 test config::tests::rejects_invalid_listener ... ok
-test firewall::tests::auto_priority_fails_when_no_safe_value ... ok
-test config::tests::rejects_port_conflict_between_listener_and_capture ... ok
-test config::tests::rejects_timeouts_zero_and_limits ... ok
-test firewall::tests::auto_priority_must_be_earlier_than_mihomo ... ok
-test firewall::tests::auto_priority_prefers_minus_100 ... ok
 test config::tests::rejects_missing_required_fields ... ok
-test firewall::tests::auto_priority_skips_occupied_and_stays_after_minus_150 ... ok
+test config::tests::rejects_bad_priority ... ok
+test firewall::tests::auto_priority_fails_when_no_safe_value ... ok
+test firewall::tests::auto_priority_must_be_earlier_than_mihomo ... ok
+test config::tests::rejects_timeouts_zero_and_limits ... ok
+test config::tests::rejects_port_conflict_between_listener_and_capture ... ok
+test firewall::tests::auto_priority_prefers_minus_100 ... ok
+test firewall::tests::detects_foreign_table_without_comment ... ok
 test firewall::tests::fixed_priority_validation ... ok
 test firewall::tests::descriptor_equivalence_accepts_bare_host_addresses_from_nft ... ok
 test firewall::tests::generated_ruleset_contains_anti_loop_exclusions_and_capture ... ok
 test firewall::tests::generated_ruleset_replace_starts_with_delete_and_scopes_cidrs ... ok
-test firewall::tests::legacy_output_rules_mark_100_and_mihomo ... ok
-test firewall::tests::mihomo_below_dynamic_floor_reports_no_safe_priority ... ok
-test firewall::tests::detects_foreign_table_without_comment ... ok
 test firewall::tests::lower_bound_tracks_route_chains_and_legacy_nat ... ok
+test firewall::tests::mihomo_below_dynamic_floor_reports_no_safe_priority ... ok
 test firewall::tests::occupied_priorities_and_mihomo ... ok
-test firewall::tests::owned_table_priority_does_not_block_reinstall ... ok
+test firewall::tests::auto_priority_skips_occupied_and_stays_after_minus_150 ... ok
+test firewall::tests::owned_priority_drift_is_rejected_by_plan_install_and_matching_priority_replaces ... ok
 test firewall::tests::parses_table_comment_and_output_chains ... ok
 test firewall::tests::rejects_bad_json ... ok
-test firewall::tests::spec_from_config_matches_config ... ok
+test firewall::tests::legacy_output_rules_mark_100_and_mihomo ... ok
+test mock::tests::parse_authority_handles_ipv4_and_bracketed_ipv6 ... ok
 test observability::tests::active_connections_saturating ... ok
 test firewall::tests::structure_validation_rejects_external_chain_rule_and_priority_drift ... ok
-test firewall::tests::owned_priority_drift_is_rejected_by_plan_install_and_matching_priority_replaces ... ok
-test observability::tests::latency_histogram_buckets_and_summary ... ok
-test mock::tests::parse_authority_handles_ipv4_and_bracketed_ipv6 ... ok
-test observability::tests::redaction_defaults_off ... ok
 test observability::tests::counters_increment_and_snapshot ... ok
+test observability::tests::latency_histogram_buckets_and_summary ... ok
+test observability::tests::latency_histograms_are_independent ... ok
+test observability::tests::redaction_defaults_off ... ok
+test observability::tests::snapshot_has_all_expected_fields ... ok
+test firewall::tests::owned_table_priority_does_not_block_reinstall ... ok
+test observability::tests::snapshot_roundtrip_serde ... ok
 test observability::tests::zero_increment_is_noop ... ok
-test platform::linux::tests::default_excluded_classes ... ok
 test platform::linux::tests::original_destination_bad_fd_returns_error_not_panic ... ok
 test platform::linux::tests::parse_rejects_short_or_wrong_family ... ok
 test platform::linux::tests::parse_v4_sockaddr ... ok
 test platform::linux::tests::parse_v6_sockaddr ... ok
 test platform::linux::tests::set_mark_bad_fd_returns_error_not_panic ... ok
-test observability::tests::snapshot_roundtrip_serde ... ok
+test firewall::tests::spec_from_config_matches_config ... ok
 test relay::tests::half_close_keeps_reverse_direction_open ... ok
-test observability::tests::snapshot_has_all_expected_fields ... ok
-test observability::tests::latency_histograms_are_independent ... ok
+test platform::linux::tests::default_excluded_classes ... ok
+test relay::tests::backpressure_small_buffers_and_tail_data ... ok
 test relay::tests::upstream_error_reports_direction ... ok
-test session::tests::client_hello_probe_failure_after_trailing_data_sent_is_unsafe ... ok
 test session::tests::bypass_reasons_cover_self_proxy_ports_cidrs ... ok
-test session::tests::client_hello_probe_failure_replays_once_with_kind ... ok
+test session::tests::client_hello_probe_failure_after_trailing_data_sent_is_unsafe ... ok
 test session::tests::direct_connect_failure_always_allows_single_fallback ... ok
+test session::tests::client_hello_probe_failure_replays_once_with_kind ... ok
 test session::tests::direct_probe_failure_before_client_hello_suppressed ... ok
-test session::tests::fallback_flow_reaches_relay_only_after_commit ... ok
 test session::tests::ipv6_self_and_capture_bypass ... ok
+test session::tests::fallback_flow_reaches_relay_only_after_commit ... ok
 test session::tests::legal_and_illegal_transition_table_is_exact ... ok
-test session::tests::non_tls_flush_marks_app_data_and_commits_direct ... ok
 test session::tests::server_first_byte_commit_forbids_fallback_forever ... ok
 test tls::tests::detects_ech_and_unknown_extensions_without_sni ... ok
 test tls::tests::early_data_record_after_client_hello_stays_trailing ... ok
-test tls::tests::glued_client_hello_and_extra_record_yields_prefix ... ok
-test relay::tests::backpressure_small_buffers_and_tail_data ... ok
+test session::tests::non_tls_flush_marks_app_data_and_commits_direct ... ok
+test tls::tests::malformed_client_hello_bodies ... ok
 test tls::tests::malformed_record_header_cases ... ok
 test tls::tests::parses_single_record_with_sni ... ok
-test tls::tests::malformed_client_hello_bodies ... ok
+test tls::tests::glued_client_hello_and_extra_record_yields_prefix ... ok
 test tls::tests::partial_stream_never_panics_and_needs_more_or_malformed ... ok
+test tls::tests::plaintext_is_not_tls ... ok
 test tls::tests::parses_without_sni ... ok
-test tls::tests::record_headers_splits_glued_records_and_stops_on_truncation ... ok
 test tls::tests::sni_ext_length_overflow_is_malformed ... ok
 test tls::tests::sni_extension_rejects_trailing_bytes_after_hostname ... ok
-test tls::tests::plaintext_is_not_tls ... ok
+test tls::tests::record_headers_splits_glued_records_and_stops_on_truncation ... ok
 test tls::tests::truncation_and_overflow_handling ... ok
 test tls::tests::splits_client_hello_across_records_at_every_boundary ... ok
 test transparent::tests::classify_redirect_non_redirect_and_rejected ... ok
-test upstream::tests::authority_formats_ipv4_and_ipv6 ... ok
-test transparent::tests::bind_two_loopback_listeners_and_release_fds ... ok
-test transparent::tests::non_redirected_getsockopt_returns_listener_addr ... ok
 test relay::tests::bidirectional_large_transfer_no_loss ... ok
+test upstream::tests::authority_formats_ipv4_and_ipv6 ... ok
+test transparent::tests::non_redirected_getsockopt_returns_listener_addr ... ok
+test transparent::tests::bind_two_loopback_listeners_and_release_fds ... ok
 test upstream::tests::direct_connect_success_and_refused ... ok
 test upstream::tests::http_connect_407_reports_auth_unsupported ... ok
 test upstream::tests::http_connect_header_overflow ... ok
@@ -289,8 +286,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/cli_firewall.rs (target/release/build/shadowpass/0079e97c04bb44af/out/cli_firewall-0079e97c04bb44af)
 
 running 4 tests
-test firewall_remove_refuses_owned_table_with_external_structure_drift ... ok
 test install_verify_failure_rolls_back_table_and_reports_compound_error ... ok
+test firewall_remove_refuses_owned_table_with_external_structure_drift ... ok
 test bad_control_socket_path_fails_fast_with_error_log ... ok
 test second_daemon_with_same_config_is_rejected_while_first_keeps_running ... ok
 
@@ -300,20 +297,20 @@ test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 13 tests
 test bypass_rules_skip_self_excluded_port_and_cidr ... ok
+test client_hello_reset_on_direct_falls_back_and_replays_hello_once_without_early_dup ... ok
+test direct_non_tls_echo_bypasses_proxy_and_relays_once ... ok
 test direct_connect_failure_falls_back_via_http_connect ... ok
 test direct_large_payload_is_relayed_without_duplication_or_loss ... ok
-test client_hello_reset_on_direct_falls_back_and_replays_hello_once_without_early_dup ... ok
-test fallback_non_200_status_fails_fast_without_recursion ... ok
-test direct_non_tls_echo_bypasses_proxy_and_relays_once ... ok
 test concurrent_fallback_sessions_complete_and_release_connections ... ok
-test non_tls_connect_failure_falls_back_and_sends_app_data_once ... ok
 test ipv6_direct_and_fallback_use_bracketed_authority ... ok
+test non_tls_connect_failure_falls_back_and_sends_app_data_once ... ok
+test fallback_non_200_status_fails_fast_without_recursion ... ok
 test server_first_byte_then_reset_commits_direct_without_fallback_or_replay ... ok
 test non_tls_app_data_then_reset_does_not_fallback_or_replay ... ok
 test client_hello_fragmentation_one_two_five_and_arbitrary_reassembles ... ok
 test failure_cache_skips_direct_for_ttl_then_reprobes ... ok
 
-test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.17s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.18s
 
    Doc-tests shadowpass
 
@@ -321,14 +318,13 @@ running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-TEST_RELEASE_RC=0
-== build release ==
-   Compiling shadowpass v0.1.0 (<home>/orca/workspaces/shadowpass/shadowpass-phase0)
-    Finished `release` profile [optimized] target(s) in 20.65s
-BUILD_RELEASE_RC=0
-== machete ==
+RC=0
+===== build-release: cargo build --workspace --release =====
+    Finished `release` profile [optimized] target(s) in 0.04s
+RC=0
+===== machete: cargo machete =====
 error: no such command: `machete`
 
 help: view all installed commands with `cargo --list`
 help: find a package to install `machete` with `cargo search cargo-machete`
-MACHETE_RC=101
+RC=101
