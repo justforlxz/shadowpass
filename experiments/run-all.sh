@@ -6,6 +6,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 source ./lib.sh
 
+if [[ ! -f "$EVIDENCE_DIR/host-nftables.log" ]]; then
+    printf 'error: missing required file: %s/host-nftables.log\n' "$EVIDENCE_DIR" >&2
+    printf 'run ./experiments/host-nftables.sh first (read-only root capture), or copy the existing log into that evidence directory.\n' >&2
+    exit 1
+fi
+
 scripts=(
     host-facts.sh
     nft-basics.sh

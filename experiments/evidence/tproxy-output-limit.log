@@ -34,7 +34,7 @@ rc=0
 ===== mark-policy-routing-does-not-capture-local-output =====
 
 $ unshare -Urn bash -c ...
-local 198.51.100.7 dev lo table 100 src 198.51.100.7 mark 1 uid <uid> 
+local 198.51.100.7 dev lo table 100 src 198.51.100.7 mark 1 uid 0 
     cache <local> 
 --- counters after a local connect attempt (mark set by nft OUTPUT):
 connect: ERROR TimeoutError('timed out')
@@ -61,7 +61,7 @@ rc=0
 
 $ unshare -Urn bash -c ...
 --- ip route get with mark:
-local 198.51.100.7 dev lo table 100 src 198.51.100.7 mark 1 uid <uid> 
+local 198.51.100.7 dev lo table 100 src 198.51.100.7 mark 1 uid 0 
     cache <local> 
 --- python connect with SO_MARK:
 connect ERROR OSError(101, 'Network is unreachable')
@@ -72,7 +72,7 @@ rc=0
 
 $ unshare -Urn bash -c ...
 connect with SO_MARK + src route: OK
-transparent listener accepted peer ('198.51.100.1', 33162) local ('198.51.100.7', 8080)
+transparent listener accepted peer ('198.51.100.1', 39408) local ('198.51.100.7', 8080)
 --- ip rule:
 0:	from all lookup local
 32765:	from all fwmark 0x1 lookup 100

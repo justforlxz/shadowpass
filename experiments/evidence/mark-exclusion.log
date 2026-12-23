@@ -6,7 +6,7 @@ $ unshare -Urn bash -c ...
 RESULT mode=v4-roundtrip listen=127.0.0.1:17890 dst=192.0.2.1:8080 count=1 accepted=1 ok=1 wrong=0 errors=0 client_errors=0 sample=local=127.0.0.1:17890 orig=192.0.2.1:8080
 --- marked client (SO_MARK 0x5350) to 127.0.0.1:8080 must bypass redirect and reach direct listener
 marked client connected OK
-direct listener accepted ('127.0.0.1', 52800)
+direct listener accepted ('127.0.0.1', 45120)
 table inet sp {
 	chain out {
 		type nat hook output priority dstnat; policy accept;

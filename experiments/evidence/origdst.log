@@ -11,7 +11,7 @@ rc=0
 
 ### v4-roundtrip-routed-destination-via-veth
 $ unshare -Urn bash /home/<user>/.cache/shadowpass/origdst-v4-roundtrip-routed-destination-via-veth.sh
-198.51.100.7 dev v0 src 198.51.100.1 uid <uid> 
+198.51.100.7 dev v0 src 198.51.100.1 uid 0 
     cache 
 RESULT mode=v4-roundtrip listen=127.0.0.1:17890 dst=198.51.100.7:8080 count=5 accepted=5 ok=5 wrong=0 errors=0 client_errors=0 sample=local=127.0.0.1:17890 orig=198.51.100.7:8080
 rc=0

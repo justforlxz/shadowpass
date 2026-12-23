@@ -36,6 +36,11 @@ the default `experiments/evidence`); a separate `--self-test` proves that a
 redirected directory is really the one being checked. It exits non-zero if any
 script, the evidence gate, or the self-test fails.
 
+`run-all.sh` requires `host-nftables.log` to already exist in the selected
+evidence directory because `host-nftables.sh` is a separate read-only root
+capture. Run `./experiments/host-nftables.sh` first; if the file is missing,
+`run-all.sh` exits with an explicit error naming the missing path.
+
 `host-nftables.sh` is intentionally not part of `run-all.sh` because it needs
 the local sudo credential and reads the host ruleset:
 
@@ -71,16 +76,21 @@ Helper files:
 - `sanitize-evidence.py`: idempotent repository-wide redaction using only
   generic patterns (host name -> `<host>`; RFC1918 IPv4 -> first two octets +
   `x.x` while keeping any CIDR suffix; CGNAT peers -> `100.x.x.x`; host-specific
-  IPv6 suffixes -> `x`; home path -> `/home/<user>`; UID -> `<uid>`; `sudo`
-  verification banner dropped; the current account name, numeric UID and
+  IPv6 suffixes -> `x`; home path -> `/home/<user>`; non-root UID -> `<uid>`,
+  `uid 0` preserved; `sudo` verification banner lines dropped while other lines,
+  including blank lines, are kept; the current account name, numeric UID and
   `unshare --map-users/--map-groups` values are derived at runtime and replaced
-  too). Applied to every evidence log and to the docs that quote them.
+  too). It refuses to touch non-evidence/non-doc files (`.sh`, `.rs`, `.py`), so
+  test addresses and network configuration literals in scripts stay executable;
+  it is applied only to every evidence log and to the docs that quote them.
 - `verify-evidence.py`: gate that checks every required log exists and carries
-  its expected `RESULT` lines, including routing counter invariants, and scans
-  every evidence log for concrete private addresses, unredacted home paths,
-  numeric UIDs, the current account/hostname and unsanitized uid/gid mappings. Reads
-  `--evidence`, then `SHADOWPASS_EVIDENCE_DIR`, then the repository default;
-  `--self-test` proves that redirection is effective.
+  its expected `RESULT` lines, including routing counter invariants; scans every
+  evidence log for concrete private addresses, unredacted home paths, non-root
+  numeric UIDs, the current account/hostname and unsanitized uid/gid mappings;
+  and rejects unexpected `Error:`/`rc=1` lines (only the documented negative-test
+  errors are allowed). Reads `--evidence`, then `SHADOWPASS_EVIDENCE_DIR`, then
+  the repository default; `--self-test` proves that redirection is effective and
+  that an injected `Error: any valid prefix` line is rejected.
 
 ## Notes
 
@@ -94,3 +104,8 @@ Helper files:
 - `origdst-probe.rs` deliberately declares the few libc entry points it needs
   instead of pulling in the `libc` crate, so the probe builds offline with
   plain `rustc`.
+- Scripts that intentionally test failing nft commands record the expected
+  nonzero `rc=` instead of using `set -e`; `routing-path-sim.sh` uses
+  `set -euo pipefail` because every setup step is required. `verify-evidence.py`
+  rejects unexpected `Error:`/`rc=1` lines, so a swallowed setup failure cannot
+  reach a PASS.

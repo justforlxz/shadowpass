@@ -3,6 +3,7 @@
 # which interface packets actually leave through, using nft output counters.
 # The host-side read-only capture cannot inject traffic; this simulation closes
 # the mechanism question, not the host-specific actual-path question.
+set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 LOG="$EVIDENCE_DIR/routing-path-sim.log"
@@ -10,15 +11,15 @@ LOG="$EVIDENCE_DIR/routing-path-sim.log"
 
 cat > "$CACHE_DIR/routing-path-sim.sh" <<'INNER'
 #!/usr/bin/env bash
-set -u
+set -euo pipefail
 ip link set lo up
 ip link add wan0 type veth peer name wanpeer
 ip link add ts0 type veth peer name tspeer
 for i in wan0 wanpeer ts0 tspeer; do ip link set "$i" up; done
 ip addr add 192.0.2.10/24 dev wan0
 ip addr add 192.0.2.1/24 dev wanpeer
-ip addr add 100.x.x.x/24 dev ts0
-ip addr add 100.x.x.x/24 dev tspeer
+ip addr add 100.64.0.2/24 dev ts0
+ip addr add 100.64.0.1/24 dev tspeer
 
 ip route add default via 192.0.2.1 dev wan0
 ip route add 1.1.1.1 dev ts0 table 52
@@ -71,13 +72,19 @@ wan_223=$(get_packets 'ip daddr 223.5.5.5 oifname "wan0"')
 ts_198=$(get_packets 'ip daddr 198.18.0.1 oifname "ts0"')
 echo "RESULT 1.1.1.1_ts0_packets=${ts_111:-0} 1.1.1.1_wan0_packets=${wan_111:-0} 223.5.5.5_wan0_packets=${wan_223:-0} 198.18.0.1_ts0_packets=${ts_198:-0}"
 INNER
-
 section "$LOG" "replicated-policy-routing-and-counter-check"
+set +e
+out="$(unshare -Urn bash "$CACHE_DIR/routing-path-sim.sh" 2>&1)"
+rc=$?
+set -e
 {
     printf '$ unshare -Urn bash %s\n' "$CACHE_DIR/routing-path-sim.sh"
-    unshare -Urn bash "$CACHE_DIR/routing-path-sim.sh" 2>&1
-    printf 'rc=%d\n\n' "$?"
+    printf '%s\n' "$out"
+    printf 'rc=%d\n\n' "$rc"
 } >> "$LOG"
 
 sanitize_log "$LOG"
+if ((rc != 0)); then
+    exit "$rc"
+fi
 echo "wrote $LOG"

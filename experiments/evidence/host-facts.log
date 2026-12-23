@@ -213,7 +213,7 @@ rc=0
 
 ### pgrep -af [m]ihomo
 $ bash -c pgrep -af "[m]ihomo" || echo "no mihomo process"
-3440788 bash -c pgrep -af "[m]ihomo" || echo "no mihomo process"
+3474354 bash -c pgrep -af "[m]ihomo" || echo "no mihomo process"
 rc=0
 
 ### mihomo-party profiles

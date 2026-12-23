@@ -20,13 +20,14 @@ $ nft -a list ruleset
 table ip filter { # handle 1
 	chain INPUT_UDCP { # handle 3
 	}
+
 	chain OUTPUT_UDCP { # handle 4
 		ip protocol tcp ip daddr 10.10.x.x-10.10.x.x tcp dport 53 counter packets 0 bytes 0 accept # handle 13
 		ip protocol udp ip daddr 10.10.x.x-10.10.x.x udp dport 53 counter packets 0 bytes 0 accept # handle 14
 		ip protocol tcp ip daddr 10.30.x.x-10.30.x.x tcp dport 53 counter packets 0 bytes 0 accept # handle 15
 		ip protocol udp ip daddr 10.30.x.x-10.30.x.x udp dport 53 counter packets 0 bytes 0 accept # handle 16
 		ip protocol tcp ip daddr 10.20.x.x-10.20.x.x tcp dport 53 counter packets 68 bytes 3440 accept # handle 17
-		ip protocol udp ip daddr 10.20.x.x-10.20.x.x udp dport 53 counter packets 1614 bytes 107551 accept # handle 18
+		ip protocol udp ip daddr 10.20.x.x-10.20.x.x udp dport 53 counter packets 1616 bytes 107685 accept # handle 18
 		ip protocol tcp ip daddr 10.0.x.x-10.0.x.x tcp dport 53 counter packets 0 bytes 0 accept # handle 19
 		ip protocol udp ip daddr 10.0.x.x-10.0.x.x udp dport 53 counter packets 0 bytes 0 accept # handle 20
 		ip protocol tcp ip daddr 10.7.x.x-10.7.x.x tcp dport 53 counter packets 0 bytes 0 accept # handle 21
@@ -44,77 +45,89 @@ table ip filter { # handle 1
 		ip daddr 10.14.x.x ip protocol tcp tcp dport 53 counter packets 0 bytes 0 accept # handle 33
 		ip daddr 10.14.x.x ip protocol udp udp dport 53 counter packets 0 bytes 0 accept # handle 34
 		ip daddr 127.0.0.53 ip protocol tcp tcp dport 53 counter packets 0 bytes 0 accept # handle 35
-		ip daddr 127.0.0.53 ip protocol udp udp dport 53 counter packets 181160 bytes 13124674 accept # handle 36
+		ip daddr 127.0.0.53 ip protocol udp udp dport 53 counter packets 182773 bytes 13242254 accept # handle 36
 	}
+
 	chain INPUT { # handle 5
 		type filter hook input priority filter; policy accept;
-		counter packets 21326636 bytes 23257637194 jump ts-input # handle 40
-		tcp dport 22 counter packets 3876 bytes 203820 accept # handle 37
-		ip protocol icmp counter packets 38458 bytes 2751699 jump INPUT_UDCP # handle 8
-		ip protocol udp counter packets 2663624 bytes 1602174871 jump INPUT_UDCP # handle 7
-		ip protocol tcp counter packets 4559472 bytes 1114919338 jump INPUT_UDCP # handle 6
+		counter packets 21604110 bytes 23674046665 jump ts-input # handle 40
+		tcp dport 22 counter packets 3924 bytes 206352 accept # handle 37
+		ip protocol icmp counter packets 38646 bytes 2764059 jump INPUT_UDCP # handle 8
+		ip protocol udp counter packets 2675373 bytes 1608553536 jump INPUT_UDCP # handle 7
+		ip protocol tcp counter packets 4571422 bytes 1116692615 jump INPUT_UDCP # handle 6
 	}
+
 	chain OUTPUT { # handle 9
 		type filter hook output priority filter; policy accept;
-		ip protocol icmp counter packets 7510 bytes 879245 jump OUTPUT_UDCP # handle 12
-		ip protocol udp counter packets 14834940 bytes 11158704410 jump OUTPUT_UDCP # handle 11
-		ip protocol tcp counter packets 10830141 bytes 7113477370 jump OUTPUT_UDCP # handle 10
+		ip protocol icmp counter packets 7572 bytes 887382 jump OUTPUT_UDCP # handle 12
+		ip protocol udp counter packets 15001704 bytes 11288449977 jump OUTPUT_UDCP # handle 11
+		ip protocol tcp counter packets 10955824 bytes 7229717421 jump OUTPUT_UDCP # handle 10
 	}
+
 	chain ts-input { # handle 38
 		ip saddr 100.x.x.x iifname "lo" counter packets 0 bytes 0 accept # handle 49
-		iifname "tailscale0" counter packets 7207678 bytes 5590555675 accept # handle 43
-		udp dport 41641 counter packets 6850807 bytes 14947127964 accept # handle 48
+		iifname "tailscale0" counter packets 7386617 bytes 5786947648 accept # handle 43
+		udp dport 41641 counter packets 6925387 bytes 15158977988 accept # handle 48
 		ip saddr 100.x.x.x/23 iifname != "tailscale0" counter packets 0 bytes 0 return # handle 50
 		ip saddr 100.x.x.x/10 iifname != "tailscale0" counter packets 0 bytes 0 drop # handle 51
 	}
+
 	chain ts-forward { # handle 39
-		iifname "tailscale0" counter packets 5249642 bytes 8202998260 meta mark set mark and 0xff00ffff xor 0x40000 # handle 44
-		meta mark & 0x00ff0000 == 0x00040000 counter packets 5249642 bytes 8202998260 accept # handle 45
+		iifname "tailscale0" counter packets 5250601 bytes 8203300466 meta mark set mark and 0xff00ffff xor 0x40000 # handle 44
+		meta mark & 0x00ff0000 == 0x00040000 counter packets 5250601 bytes 8203300466 accept # handle 45
 		ip saddr 100.x.x.x/10 oifname "tailscale0" counter packets 0 bytes 0 drop # handle 46
-		oifname "tailscale0" counter packets 2535232 bytes 3863825818 accept # handle 47
+		oifname "tailscale0" counter packets 2536169 bytes 3864476783 accept # handle 47
 	}
+
 	chain FORWARD { # handle 41
 		type filter hook forward priority filter; policy accept;
-		counter packets 7784874 bytes 12066824078 jump ts-forward # handle 42
+		counter packets 7786770 bytes 12067777249 jump ts-forward # handle 42
 	}
 }
 table ip nat { # handle 2
 	chain ts-postrouting { # handle 2
-		meta mark & 0x00ff0000 == 0x00040000 counter packets 4695 bytes 342495 masquerade # handle 5
+		meta mark & 0x00ff0000 == 0x00040000 counter packets 4698 bytes 342850 masquerade # handle 5
 	}
+
 	chain POSTROUTING { # handle 3
 		type nat hook postrouting priority srcnat; policy accept;
-		counter packets 694442 bytes 54809203 jump ts-postrouting # handle 4
+		counter packets 698545 bytes 55169837 jump ts-postrouting # handle 4
 	}
 }
 table ip6 filter { # handle 3
 	chain INPUT_UDCP { # handle 3
 	}
+
 	chain OUTPUT_UDCP { # handle 4
 	}
+
 	chain INPUT { # handle 5
 		type filter hook input priority filter; policy accept;
-		counter packets 2077540 bytes 1405588608 jump ts-input # handle 15
-		meta l4proto ipv6-icmp counter packets 8079 bytes 688068 jump INPUT_UDCP # handle 8
-		meta l4proto udp counter packets 1955463 bytes 1386745968 jump INPUT_UDCP # handle 7
-		meta l4proto tcp counter packets 35968 bytes 2163380 jump INPUT_UDCP # handle 6
+		counter packets 2084879 bytes 1410953696 jump ts-input # handle 15
+		meta l4proto ipv6-icmp counter packets 8120 bytes 691660 jump INPUT_UDCP # handle 8
+		meta l4proto udp counter packets 1962547 bytes 1392057392 jump INPUT_UDCP # handle 7
+		meta l4proto tcp counter packets 36116 bytes 2172260 jump INPUT_UDCP # handle 6
 	}
+
 	chain OUTPUT { # handle 9
 		type filter hook output priority filter; policy accept;
-		meta l4proto ipv6-icmp counter packets 5419 bytes 416000 jump OUTPUT_UDCP # handle 12
-		meta l4proto udp counter packets 356202 bytes 136558141 jump OUTPUT_UDCP # handle 11
-		meta l4proto tcp counter packets 36332 bytes 2901260 jump OUTPUT_UDCP # handle 10
+		meta l4proto ipv6-icmp counter packets 5439 bytes 417424 jump OUTPUT_UDCP # handle 12
+		meta l4proto udp counter packets 357249 bytes 137084645 jump OUTPUT_UDCP # handle 11
+		meta l4proto tcp counter packets 36480 bytes 2913100 jump OUTPUT_UDCP # handle 10
 	}
+
 	chain ts-input { # handle 13
 		ip6 saddr fd7a:115c:a1e0::x iifname "lo" counter packets 0 bytes 0 accept # handle 23
-		iifname "tailscale0" counter packets 78082 bytes 16022870 accept # handle 18
+		iifname "tailscale0" counter packets 78148 bytes 16064062 accept # handle 18
 		udp dport 41641 counter packets 0 bytes 0 accept # handle 22
 	}
+
 	chain ts-forward { # handle 14
 		iifname "tailscale0" counter packets 0 bytes 0 meta mark set mark and 0xff00ffff xor 0x40000 # handle 19
 		meta mark & 0x00ff0000 == 0x00040000 counter packets 0 bytes 0 accept # handle 20
 		oifname "tailscale0" counter packets 0 bytes 0 accept # handle 21
 	}
+
 	chain FORWARD { # handle 16
 		type filter hook forward priority filter; policy accept;
 		counter packets 0 bytes 0 jump ts-forward # handle 17
@@ -124,29 +137,32 @@ table ip6 nat { # handle 4
 	chain ts-postrouting { # handle 2
 		meta mark & 0x00ff0000 == 0x00040000 counter packets 0 bytes 0 xt target "MASQUERADE" # handle 5
 	}
+
 	chain POSTROUTING { # handle 3
 		type nat hook postrouting priority srcnat; policy accept;
-		counter packets 216457 bytes 20623477 jump ts-postrouting # handle 4
+		counter packets 216972 bytes 20677555 jump ts-postrouting # handle 4
 	}
 }
 table ip mangle { # handle 5
 	chain PREROUTING { # handle 1
 		type filter hook prerouting priority mangle; policy accept;
-		ct state related,established ct mark and 0xff0000 != 0x0 counter packets 5650818 bytes 14723193577 meta mark set ct mark and 0xff0000 # handle 2
+		ct state related,established ct mark and 0xff0000 != 0x0 counter packets 5709700 bytes 14929184642 meta mark set ct mark and 0xff0000 # handle 2
 	}
+
 	chain OUTPUT { # handle 3
 		type route hook output priority mangle; policy accept;
-		ct state new meta mark & 0x00ff0000 != 0x00000000 counter packets 183699 bytes 20783288 ct mark set mark and 0xff0000 # handle 4
+		ct state new meta mark & 0x00ff0000 != 0x00000000 counter packets 184549 bytes 20874211 ct mark set mark and 0xff0000 # handle 4
 	}
 }
 table ip6 mangle { # handle 6
 	chain PREROUTING { # handle 1
 		type filter hook prerouting priority mangle; policy accept;
-		ct state related,established ct mark and 0xff0000 != 0x0 counter packets 1380 bytes 111364 meta mark set ct mark and 0xff0000 # handle 2
+		ct state related,established ct mark and 0xff0000 != 0x0 counter packets 1381 bytes 111424 meta mark set ct mark and 0xff0000 # handle 2
 	}
+
 	chain OUTPUT { # handle 3
 		type route hook output priority mangle; policy accept;
-		ct state new meta mark & 0x00ff0000 != 0x00000000 counter packets 97708 bytes 11901036 ct mark set mark and 0xff0000 # handle 4
+		ct state new meta mark & 0x00ff0000 != 0x00000000 counter packets 98160 bytes 11952048 ct mark set mark and 0xff0000 # handle 4
 	}
 }
 # stderr:

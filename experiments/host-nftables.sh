@@ -50,7 +50,13 @@ print(json.load(open(sys.argv[1], encoding="utf-8"))["default"]["password"])
         printf 'capture failed (no rc file): %s\n' "$name" >&2
         return 1
     fi
-    printf 'captured %s rc=%s\n' "$name" "$(cat "$CAP/$name.rc")"
+    local rcval
+    rcval="$(cat "$CAP/$name.rc")"
+    printf 'captured %s rc=%s\n' "$name" "$rcval"
+    if [[ "$rcval" != "0" ]]; then
+        printf 'capture failed: %s rc=%s\n' "$name" "$rcval" >&2
+        return 1
+    fi
 }
 
 sudo_capture nft-text  'nft -a list ruleset'
@@ -65,7 +71,9 @@ import os
 import re
 import sys
 
-cap, log_path = sys.argv[1], sys.argv[2]
+cap = sys.argv[1]
+log_path = sys.argv[2]
+
 
 # Concrete Tailscale CGNAT peer/interface addresses are personal identifiers.
 # CIDR ranges (e.g. 100.x.x.x/10) are kept: they are part of the design input.
@@ -76,7 +84,9 @@ V6_TAILSCALE = re.compile(r"fd7a:115c:a1e0::[0-9a-f]+(?::[0-9a-f]+)*(?![\da-f:/]
 def sanitize(text):
     text = V4_CGNAT.sub("100.x.x.x", text)
     text = V6_TAILSCALE.sub("fd7a:115c:a1e0::x", text)
-    return "\n".join(line for line in text.splitlines() if line.strip() != "")
+    # Drop only the localized PAM banner; keep every other line, including
+    # blank lines and tool errors, so failures are never silently swallowed.
+    return "\n".join(line for line in text.splitlines() if line.strip() != "验证成功")
 
 
 def read(name):

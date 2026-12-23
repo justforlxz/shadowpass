@@ -2,8 +2,6 @@
 ===== replicated-policy-routing-and-counter-check =====
 
 $ unshare -Urn bash /home/<user>/.cache/shadowpass/routing-path-sim.sh
-Error: any valid prefix is expected rather than "100.x.x.x/24".
-Error: any valid prefix is expected rather than "100.x.x.x/24".
 --- replicated rules:
 0:	from all lookup local
 5210:	from all fwmark 0x80000/0xff0000 lookup main
@@ -13,11 +11,11 @@ Error: any valid prefix is expected rather than "100.x.x.x/24".
 32766:	from all lookup main
 32767:	from all lookup default
 --- route lookup:
-1.1.1.1 dev ts0 table 52 src 192.0.2.1 uid <uid> 
+1.1.1.1 dev ts0 table 52 src 100.x.x.x uid 0 
     cache 
-223.5.5.5 via 192.0.2.1 dev wan0 src 192.0.2.10 uid <uid> 
+223.5.5.5 via 192.0.2.1 dev wan0 src 192.0.2.10 uid 0 
     cache 
-198.18.0.1 dev ts0 table 52 src 192.0.2.1 uid <uid> 
+198.18.0.1 dev ts0 table 52 src 100.x.x.x uid 0 
     cache 
 sent 1.1.1.1
 sent 223.5.5.5

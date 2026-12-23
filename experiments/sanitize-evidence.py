@@ -37,6 +37,9 @@ def _home(match: re.Match[str]) -> str:
 def _home_placeholder(match: re.Match[str]) -> str:
     return "/home/<user>" + (match.group("rest") or "")
 
+def _uid(match: re.Match[str]) -> str:
+    # UID 0 is root; keep it readable, redact only real user UIDs.
+    return "uid 0" if match.group(1) == "0" else "uid <uid>"
 
 REPLACEMENTS = (
     # Kernel identification line: "Linux <hostname> 6.6..." -> "Linux <host> 6.6..."
@@ -77,9 +80,12 @@ REPLACEMENTS = (
     # literal values never live in this file. `--map-users/--map-groups`
     # values from unshare carry subordinate UID/GID ranges and are redacted too.
     (re.compile(rf"\b{re.escape(CURRENT_USER)}\b"), "<user>"),
-    (re.compile(rf"\b{re.escape(CURRENT_UID)}\b"), "<uid>"),
+    (
+        re.compile(rf"\b{re.escape(CURRENT_UID)}\b") if CURRENT_UID != "0" else re.compile(r"(?!x)x"),
+        "<uid>",
+    ),
     (re.compile(r"(--map-(?:users|groups)=\d+:)\d+(:\d+)"), r"\1<id>\2"),
-    (re.compile(r"\buid\s+\d+\b"), "uid <uid>"),
+    (re.compile(r"\buid\s+(\d+)\b"), _uid),
 )
 
 
@@ -94,6 +100,11 @@ def sanitize(text: str) -> str:
 def main(paths: list[str]) -> int:
     for raw in paths:
         path = Path(raw)
+        # Evidence logs and docs only: never rewrite script/probe sources, whose
+        # literal test addresses and network configuration must stay executable.
+        if path.suffix not in {".log", ".md"}:
+            print(f"refusing to sanitize non-evidence/non-doc file: {path}", file=sys.stderr)
+            return 1
         original = path.read_text(encoding="utf-8", errors="replace")
         updated = sanitize(original)
         if updated != original:

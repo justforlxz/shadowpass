@@ -134,10 +134,29 @@ LEAK_PATTERNS = (
         "concrete 172.16/12 address",
     ),
     (r"/home/(?!<user>)[A-Za-z0-9._@-]+", "unredacted home path"),
-    (r"\buid\s+\d+\b", "concrete UID"),
+    (r"\buid\s+(?!0\b)\d+\b", "concrete UID"),
     (r"/home/<user>@[A-Za-z0-9._-]+", "partially redacted home path"),
     (r"--map-(?:users|groups)=\d+:\d+:\d+", "unsanitized uid/gid mapping"),
 )
+
+# Tool errors that are intentional negative-test results. Any other "Error:"
+# line (for example an iproute2 argument error that was previously swallowed)
+# fails the gate. Nonzero rc lines are also checked so a failed script cannot
+# pass merely because it produced a benign-looking summary.
+EXPECTED_ERROR_LINES = (
+    r"Error: ipv4: FIB table does not exist\.",
+    r"netlink: Error: cache initialization failed: Operation not permitted",
+    r"Error: Could not process rule: Operation not supported",
+    r"Error: syntax error, unexpected newline",
+    r"Error: Could not process rule: No such file or directory",
+    r'priority=-(?:201|200) rc=1 Error: Chains of type "nat" must have a priority value above -200',
+)
+EXPECTED_RC1_LINES = (
+    r"^(?:nat_output_tproxy_rc|filter_output_tproxy_rc|v2bad_rc|delete_missing_rc)=1$",
+    r"^priority=-(?:201|200) rc=1 ",
+    r"^expected failure: conntrack entry expired after 4s, probe_rc=1$",
+)
+EXPECTED_BARE_RC1_COUNTS = {"host-facts.log": 2}
 
 
 def resolve_evidence(argv: list[str] | None = None) -> tuple[Path, bool]:
@@ -212,6 +231,35 @@ def check_privacy(evidence: Path) -> list[str]:
     return failures
 
 
+def check_errors(evidence: Path) -> list[str]:
+    failures: list[str] = []
+    for path in sorted(evidence.glob("*.log")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        bare_rc1 = 0
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if "Error:" in line and not any(
+                re.search(pattern, line) for pattern in EXPECTED_ERROR_LINES
+            ):
+                failures.append(
+                    f"{path.name}:{lineno}: unexpected Error line: {stripped[:160]}"
+                )
+            if "rc=1" in line:
+                if re.fullmatch(r"rc=1", stripped):
+                    bare_rc1 += 1
+                elif not any(
+                    re.search(pattern, line) for pattern in EXPECTED_RC1_LINES
+                ):
+                    failures.append(
+                        f"{path.name}:{lineno}: unexpected rc=1 line: {stripped[:160]}"
+                    )
+        expected = EXPECTED_BARE_RC1_COUNTS.get(path.name, 0)
+        if bare_rc1 != expected:
+            failures.append(
+                f"{path.name}: unexpected bare rc=1 count {bare_rc1} (expected {expected})"
+            )
+    return failures
+
 def run_gate(evidence: Path) -> tuple[list[str], int]:
     failures: list[str] = []
     for name, patterns in REQUIRED.items():
@@ -233,12 +281,18 @@ def run_gate(evidence: Path) -> tuple[list[str], int]:
         print("FAIL privacy scan")
     else:
         print("PASS privacy scan")
+    error_failures = check_errors(evidence)
+    if error_failures:
+        failures.extend(error_failures)
+        print("FAIL log error scan")
+    else:
+        print("PASS log error scan")
     if failures:
         print(f"\nEVIDENCE GATE FAILED: {len(failures)} problem(s)")
         for item in failures:
             print(" -", item)
         return failures, 1
-    print(f"\nEVIDENCE GATE PASSED: {len(REQUIRED) + 2} checks")
+    print(f"\nEVIDENCE GATE PASSED: {len(REQUIRED) + 3} checks")
     return [], 0
 
 
@@ -287,6 +341,18 @@ def self_test() -> int:
         if arg_wins.returncode == 0 or "v6only.log: missing" not in arg_wins.stdout:
             failures.append("--evidence did not override SHADOWPASS_EVIDENCE_DIR")
 
+        # A benign-looking log that still carries an unexpected tool Error must fail.
+        shutil.copy2(source / "v6only.log", redirected / "v6only.log")
+        with (redirected / "routing-path-sim.log").open("a", encoding="utf-8") as fh:
+            fh.write('\nError: any valid prefix is expected rather than "100.x.x.x/24".\n')
+        injected = subprocess.run(
+            [sys.executable, script, "--evidence", str(redirected)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if injected.returncode == 0 or "unexpected Error line" not in injected.stdout:
+            failures.append("gate did not reject an unexpected Error line")
     if failures:
         print("SELF-TEST FAILED")
         for item in failures:

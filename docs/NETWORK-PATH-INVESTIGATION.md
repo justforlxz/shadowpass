@@ -88,8 +88,8 @@ default via 10.20.x.1 dev wlp1s0 proto dhcp src 10.20.x.y metric 600
 10.20.x.x/23 dev wlp1s0 proto kernel scope link src 10.20.x.y metric 600
 
 $ ip -6 route show
-240e:668:120a::x dev wlp1s0 proto kernel metric 600 pref medium
-240e:668:120a::/112 dev wlp1s0 proto ra metric 600 pref medium
+240e:x dev wlp1s0 proto kernel metric 600 pref medium
+240e:x/112 dev wlp1s0 proto ra metric 600 pref medium
 fd7a:115c:a1e0::x dev tailscale0 proto kernel metric 256 pref medium
 fe80::/64 dev tailscale0 proto kernel metric 256 pref medium
 fe80::/64 dev wlp1s0 proto kernel metric 1024 pref medium
@@ -330,7 +330,7 @@ prerouting ... counter packets 0 bytes 0 tproxy to :17890
 
 ```text
 $ ip route get 198.51.100.7 mark 1
-local 198.51.100.7 dev lo table 100 src 198.51.100.7 mark 1 uid <uid>
+local 198.51.100.7 dev lo table 100 src 198.51.100.7 mark 1 uid 0
 
 $ connect(...)
 connect ERROR OSError(101, 'Network is unreachable')
