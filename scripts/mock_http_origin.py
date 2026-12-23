@@ -53,7 +53,13 @@ def write_stats():
     os.replace(tmp, _stats_file)
 
 
-class V6Server(ThreadingHTTPServer):
+class V4Server(ThreadingHTTPServer):
+    request_queue_size = 512
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class V6Server(V4Server):
     address_family = socket.AF_INET6
 
 
@@ -71,7 +77,7 @@ def main():
     _body = args.body.encode()
     _stats_file = args.stats_file
     write_stats()
-    server_cls = V6Server if ":" in host else ThreadingHTTPServer
+    server_cls = V6Server if ":" in host else V4Server
     server = server_cls((host, port), Handler)
     with open(args.ready_file, "w", encoding="utf-8") as fh:
         json.dump({"addr": args.listen}, fh)

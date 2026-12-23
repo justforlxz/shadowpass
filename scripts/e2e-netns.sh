@@ -69,6 +69,12 @@ done
 WORK="${SP_E2E_WORK:-$HOME/.cache/shadowpass-e2e-$$}"
 mkdir -p "$WORK"
 WORK="$(cd "$WORK" && pwd)"
+chmod 0755 "$WORK"
+PROXY_WORK="$WORK/proxy-uid"
+mkdir -p "$PROXY_WORK"
+chmod 0777 "$PROXY_WORK"
+PROXY_MAIN="$PROXY_WORK/proxy_main.json"
+PROXY_MAIN_READY="$PROXY_WORK/proxy_main.ready"
 CFG="$WORK/config.toml"
 CFG2="$WORK/config2.toml"
 PIDS=()
@@ -243,6 +249,39 @@ sleep_short() {
     sleep 0.25
 }
 
+skuid_return_counter() {
+    nft -j list table inet shadowpass 2>/dev/null | python3 -c '
+import json
+import sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print(0)
+    raise SystemExit(0)
+best = 0
+for item in data.get("nftables", []):
+    rule = item.get("rule")
+    if not isinstance(rule, dict):
+        continue
+    exprs = rule.get("expr") or []
+    has_skuid = any(
+        isinstance(e, dict)
+        and isinstance(e.get("match"), dict)
+        and isinstance(e["match"].get("left"), dict)
+        and isinstance(e["match"]["left"].get("meta"), dict)
+        and e["match"]["left"]["meta"].get("key") == "skuid"
+        and e["match"].get("right") == 1000
+        for e in exprs
+    )
+    if not has_skuid:
+        continue
+    for e in exprs:
+        if isinstance(e, dict) and isinstance(e.get("counter"), dict):
+            best = max(best, int(e["counter"].get("packets", 0)))
+print(best)
+'
+}
+
 # --- namespace and network setup -------------------------------------------
 ip link set lo up || die "root lo up"
 ip addr add 10.0.0.1/32 dev lo || die "root lo 10.0.0.1"
@@ -274,6 +313,7 @@ start_http_origin http_v6_fallback "[2001:db8:1::20]:18081" V6FALLBACK_OK
 start_http_origin http_bypass_cidr "198.51.100.99:18080" BYPASS_OK
 start_http_origin http_bypass_port "198.51.100.10:18084" BYPORT_OK
 start_http_origin http_direct_only "198.51.100.10:18089" EXTRA_OK
+start_http_origin http_proxy_target "198.51.100.20:18080" PROXY_TARGET_OK
 
 start_mock_origin rst_ch_18443 "198.51.100.10:18443" rst-after-ch
 for port in 18445 18446 18447 18448 18449; do
@@ -289,21 +329,29 @@ start_root_http_origin http_loopback "127.0.0.1:18080" LOOPBACK_OK
 start_root_http_origin http_private "10.0.0.1:18080" PRIVATE_OK
 
 # --- mock proxies in the root netns ---------------------------------------
-"$SP_MOCK" proxy --listen 127.0.0.1:17891 --mode ok \
-    --stats-file "$WORK/proxy_main.json" --ready-file "$WORK/proxy_main.ready" \
+PROXY_CMD=("$SP_MOCK" proxy --listen 127.0.0.1:17891 --mode ok \
+    --stats-file "$PROXY_MAIN" --ready-file "$PROXY_MAIN_READY" \
     --map 198.51.100.30:18080=198.51.100.20:18081 \
     --map 198.51.100.30:18086=198.51.100.20:18081 \
     --map 198.51.100.30:18087=198.51.100.20:18081 \
+    --map 198.51.100.30:18091=198.51.100.20:18080 \
     --map 198.51.100.10:18443=198.51.100.20:18444 \
     --map 198.51.100.10:18445=198.51.100.20:18444 \
     --map 198.51.100.10:18446=198.51.100.20:18444 \
     --map 198.51.100.10:18447=198.51.100.20:18444 \
     --map 198.51.100.10:18448=198.51.100.20:18444 \
     --map 198.51.100.10:18449=198.51.100.20:18444 \
-    "--map" "[2001:db8:1::30]:18080=[2001:db8:1::20]:18081" \
-    >"$WORK/proxy_main.log" 2>&1 &
-PIDS+=($!)
-wait_file "$WORK/proxy_main.ready" || die "main mock proxy did not become ready"
+    "--map" "[2001:db8:1::30]:18080=[2001:db8:1::20]:18081")
+if [[ "${SP_E2E_UID_MAP:-0}" == "1" && "${SP_E2E_NEGATIVE_PROXY_EXCLUDE:-0}" != "1" ]]; then
+    # Production model: the external upstream (e.g. Mihomo) runs under its own
+    # UID and exclude_uids makes its outbound connections bypass capture.
+    setpriv --reuid=1000 --regid=1000 --clear-groups "${PROXY_CMD[@]}" >"$WORK/proxy_main.log" 2>&1 &
+else
+    "${PROXY_CMD[@]}" >"$WORK/proxy_main.log" 2>&1 &
+fi
+PROXY_PID=$!
+PIDS+=($PROXY_PID)
+wait_file "$PROXY_MAIN_READY" || die "main mock proxy did not become ready"
 
 "$SP_MOCK" proxy --listen 127.0.0.1:17892 --mode status --status 403 \
     --stats-file "$WORK/proxy2.json" --ready-file "$WORK/proxy2.ready" \
@@ -330,7 +378,7 @@ table = "shadowpass"
 chain = "output"
 priority = "auto"
 capture_protocols = ["tcp"]
-capture_ports = [18080, 18082, 18083, 18084, 18085, 18086, 18087, 18088, 18089, 18443, 18445, 18446, 18447, 18448, 18449]
+capture_ports = [18080, 18082, 18083, 18084, 18085, 18086, 18087, 18088, 18089, 18091, 18443, 18445, 18446, 18447, 18448, 18449]
 capture_cidrs = ["198.51.100.0/24", "2001:db8:1::/64", "127.0.0.0/8", "10.0.0.0/8"]
 exclude_uids = [1000]
 exclude_cidrs = ["198.51.100.99/32", "203.0.113.0/24"]
@@ -354,7 +402,7 @@ level = "info"
 log_targets = false
 
 [control]
-socket_path = "$WORK/control.sock"
+socket_path = "$WORK/control/control.sock"
 EOF
 
 cat >"$CFG2" <<EOF
@@ -398,7 +446,7 @@ level = "info"
 log_targets = false
 
 [control]
-socket_path = "$WORK/control2.sock"
+socket_path = "$WORK/control2/control2.sock"
 EOF
 
 "$SP_BIN" --config "$CFG" check-config >"$WORK/check_config.json" 2>"$WORK/check_config.err" \
@@ -430,7 +478,7 @@ case1() {
     eq "response body" "$body" "DIRECT_OK"
     numeq "accepted_delta" "$(( $(main_stat accepted) - acc0 ))" 1
     numeq "direct_successes_delta" "$(( $(main_stat direct_successes) - direct0 ))" 1
-    numeq "proxy_connect_requests" "$(proxy_count "$WORK/proxy_main.json")" 0
+    numeq "proxy_connect_requests" "$(proxy_count "$PROXY_MAIN")" 0
     numeq "http_direct_requests" "$(origin_field "$WORK/http_direct.json" requests)" 1
     record_case "1 transparent-capture-plain-curl"
 }
@@ -444,7 +492,7 @@ case2() {
     sleep_short
     eq "response body" "$body" "DIRECT_OK"
     numeq "direct_successes_delta" "$(( $(main_stat direct_successes) - direct0 ))" 1
-    numeq "proxy_connect_requests" "$(proxy_count "$WORK/proxy_main.json")" 0
+    numeq "proxy_connect_requests" "$(proxy_count "$PROXY_MAIN")" 0
     numeq "http_direct_requests" "$(origin_field "$WORK/http_direct.json" requests)" 2
     record_case "2 direct-success-no-proxy"
 }
@@ -461,7 +509,7 @@ case3() {
     cr0=$(main_stat cache_records)
     acc0=$(main_stat accepted)
     fb_req0=$(origin_field "$WORK/http_fallback.json" requests)
-    pc0=$(proxy_count "$WORK/proxy_main.json" "$target")
+    pc0=$(proxy_count "$PROXY_MAIN" "$target")
     body=$(curl -sS --max-time 3 "http://$target/case3")
     sleep_short
     eq "response body" "$body" "FALLBACK_OK"
@@ -471,9 +519,9 @@ case3() {
     numeq "fallback_successes_delta" "$(( $(main_stat fallback_successes) - fs0 ))" 1
     numeq "cache_records_delta" "$(( $(main_stat cache_records) - cr0 ))" 1
     numeq "accepted_delta" "$(( $(main_stat accepted) - acc0 ))" 1
-    numeq "proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 1
+    numeq "proxy_target_count_delta" "$(( $(proxy_count "$PROXY_MAIN" "$target") - pc0 ))" 1
     numeq "fallback_origin_requests_delta" "$(( $(origin_field "$WORK/http_fallback.json" requests) - fb_req0 ))" 1
-    numge "proxy_target_c2o" "$(proxy_c2o "$WORK/proxy_main.json" "$target")" 1
+    numge "proxy_target_c2o" "$(proxy_c2o "$PROXY_MAIN" "$target")" 1
     record_case "3 connect-failure-fallback"
 }
 
@@ -491,7 +539,7 @@ case4() {
     f_ch0=$(o_field tls_http client_hello_bytes)
     f_appc0=$(o_field tls_http application_data_chunks)
     f_appb0=$(o_field tls_http application_data_bytes)
-    pc0=$(proxy_count "$WORK/proxy_main.json" "$target")
+    pc0=$(proxy_count "$PROXY_MAIN" "$target")
     fa0=$(main_stat fallback_attempts)
     tls0=$(main_stat tls_client_hello)
     fb0=$(main_stat fallback_successes)
@@ -517,7 +565,7 @@ case4() {
     numeq "fallback_accepted_delta" "$(( $(o_field tls_http accepted_connections) - f_acc0 ))" 1
     numge "fallback_app_chunks_delta" "$(( $(o_field tls_http application_data_chunks) - f_appc0 ))" 1
     numeq "fallback_get_bytes_delta" "$(( $(o_field tls_http application_data_bytes) - f_appb0 ))" "$GET_LEN"
-    numeq "proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 1
+    numeq "proxy_target_count_delta" "$(( $(proxy_count "$PROXY_MAIN" "$target") - pc0 ))" 1
     numeq "fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa0 ))" 1
     numeq "tls_client_hello_delta" "$(( $(main_stat tls_client_hello) - tls0 ))" 1
     numeq "fallback_successes_delta" "$(( $(main_stat fallback_successes) - fb0 ))" 1
@@ -538,7 +586,7 @@ case5() {
         d_acc0=$(o_field "$tag" accepted_connections)
         d_ch0=$(o_field "$tag" client_hello_bytes)
         f_ch0=$(o_field tls_http client_hello_bytes)
-        pc0=$(proxy_count "$WORK/proxy_main.json" "$target")
+        pc0=$(proxy_count "$PROXY_MAIN" "$target")
         local rc=0
         python3 "$BASE_DIR/scripts/raw_tls_probe.py" --target "$target" --mode ch \
             --chunk-sizes "$sizes" --settle-ms 300 >"$WORK/raw_$port.out" 2>&1 || rc=$?
@@ -546,14 +594,14 @@ case5() {
             case_fail "raw probe port $port rc=$rc: $(cat "$WORK/raw_$port.out")"
         fi
         sleep_short
-        pc1=$(proxy_count "$WORK/proxy_main.json" "$target")
+        pc1=$(proxy_count "$PROXY_MAIN" "$target")
         d_ch=$(( $(o_field "$tag" client_hello_bytes) - d_ch0 ))
         d_f_ch=$(( $(o_field tls_http client_hello_bytes) - f_ch0 ))
         numeq "port=$port direct_accepted_delta" "$(( $(o_field "$tag" accepted_connections) - d_acc0 ))" 1
         numeq "port=$port direct_ch_bytes_delta" "$d_ch" "$CH_LEN"
         numeq "port=$port fallback_ch_bytes_delta" "$d_f_ch" "$CH_LEN"
         numeq "port=$port proxy_count_delta" "$(( pc1 - pc0 ))" 1
-        numeq "port=$port proxy_c2o" "$(proxy_c2o "$WORK/proxy_main.json" "$target")" "$CH_LEN"
+        numeq "port=$port proxy_c2o" "$(proxy_c2o "$PROXY_MAIN" "$target")" "$CH_LEN"
     done
     record_case "5 client-hello-fragmentation"
 }
@@ -565,7 +613,7 @@ case6() {
     local d_app0 f_ch0 pc0 c_buf0 c_exp0 c_dup0 fa0
     d_app0=$(o_field rst_ch_18449 application_data_bytes)
     f_ch0=$(o_field tls_http client_hello_bytes)
-    pc0=$(proxy_count "$WORK/proxy_main.json" "$target")
+    pc0=$(proxy_count "$PROXY_MAIN" "$target")
     c_buf0=$(main_stat early_data_buffered_connections)
     c_exp0=$(main_stat early_data_expanded)
     c_dup0=$(main_stat replay_duplicates_prevented)
@@ -579,8 +627,8 @@ case6() {
     sleep_short
     numeq "direct_app_bytes_delta" "$(( $(o_field rst_ch_18449 application_data_bytes) - d_app0 ))" 0
     numeq "fallback_ch_bytes_delta" "$(( $(o_field tls_http client_hello_bytes) - f_ch0 ))" "$CH_LEN"
-    numeq "proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 1
-    numeq "proxy_c2o_exact_once" "$(proxy_c2o "$WORK/proxy_main.json" "$target")" "$(( CH_LEN + EARLY_RECORD_LEN ))"
+    numeq "proxy_target_count_delta" "$(( $(proxy_count "$PROXY_MAIN" "$target") - pc0 ))" 1
+    numeq "proxy_c2o_exact_once" "$(proxy_c2o "$PROXY_MAIN" "$target")" "$(( CH_LEN + EARLY_RECORD_LEN ))"
     numeq "early_data_buffered_delta" "$(( $(main_stat early_data_buffered_connections) - c_buf0 ))" 1
     numeq "early_data_expanded_delta" "$(( $(main_stat early_data_expanded) - c_exp0 ))" 1
     numeq "replay_duplicates_prevented_delta" "$(( $(main_stat replay_duplicates_prevented) - c_dup0 ))" 1
@@ -599,7 +647,7 @@ case7() {
     fb0=$(main_stat fallback_attempts)
     retry0=$(main_stat retry_allowed)
     cmt0=$(main_stat first_byte_committed_direct)
-    pc0=$(proxy_count "$WORK/proxy_main.json")
+    pc0=$(proxy_count "$PROXY_MAIN")
     local out rc=0
     out=$(python3 "$BASE_DIR/scripts/raw_tls_probe.py" --target "198.51.100.10:18082" --mode ch --settle-ms 250 --read-first-byte 2>&1) || rc=$?
     sleep_short
@@ -616,7 +664,7 @@ case7() {
     numeq "fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fb0 ))" 0
     numeq "retry_allowed_delta" "$(( $(main_stat retry_allowed) - retry0 ))" 0
     numeq "first_byte_committed_direct_delta" "$(( $(main_stat first_byte_committed_direct) - cmt0 ))" 1
-    numeq "proxy_connect_total_delta" "$(( $(proxy_count "$WORK/proxy_main.json") - pc0 ))" 0
+    numeq "proxy_connect_total_delta" "$(( $(proxy_count "$PROXY_MAIN") - pc0 ))" 0
     record_case "7 first-byte-rst-no-fallback"
 }
 
@@ -637,7 +685,7 @@ case8() {
     local fa0 fs0 pc0 fb_req0 fb_bytes0
     fa0=$(main_stat fallback_attempts)
     fs0=$(main_stat fallback_successes)
-    pc0=$(proxy_count "$WORK/proxy_main.json" "$target")
+    pc0=$(proxy_count "$PROXY_MAIN" "$target")
     fb_req0=$(origin_field "$WORK/http_fallback.json" requests)
     fb_bytes0=$(origin_field "$WORK/http_fallback.json" request_bytes)
     body=$(curl -sS --max-time 3 -X POST --data-binary "payload-xyz" "http://$target/case8fb")
@@ -645,7 +693,7 @@ case8() {
     eq "connect-fail fallback body" "$body" "FALLBACK_OK"
     numeq "fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa0 ))" 1
     numeq "fallback_successes_delta" "$(( $(main_stat fallback_successes) - fs0 ))" 1
-    numeq "proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 1
+    numeq "proxy_target_count_delta" "$(( $(proxy_count "$PROXY_MAIN" "$target") - pc0 ))" 1
     numeq "fallback_origin_requests_delta" "$(( $(origin_field "$WORK/http_fallback.json" requests) - fb_req0 ))" 1
     numeq "fallback_origin_post_bytes_delta" "$(( $(origin_field "$WORK/http_fallback.json" request_bytes) - fb_bytes0 ))" 11
 
@@ -655,7 +703,7 @@ case8() {
     n_app0=$(o_field direct_nontls_rst application_data_bytes)
     fb1=$(main_stat fallback_attempts)
     retry1=$(main_stat retry_allowed)
-    pc_before=$(proxy_count "$WORK/proxy_main.json")
+    pc_before=$(proxy_count "$PROXY_MAIN")
     rc=0
     curl -sS --max-time 2 "http://198.51.100.10:18083/case8app" -o "$WORK/case8app.out" \
         2>"$WORK/case8app.err" || rc=$?
@@ -665,7 +713,7 @@ case8() {
     numge "non-tls-rst app_bytes_delta" "$(( $(o_field direct_nontls_rst application_data_bytes) - n_app0 ))" 1
     numeq "non-tls-rst fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fb1 ))" 0
     numeq "non-tls-rst retry_allowed_delta" "$(( $(main_stat retry_allowed) - retry1 ))" 0
-    numeq "non-tls-rst proxy_connect_delta" "$(( $(proxy_count "$WORK/proxy_main.json") - pc_before ))" 0
+    numeq "non-tls-rst proxy_connect_delta" "$(( $(proxy_count "$PROXY_MAIN") - pc_before ))" 0
     record_case "8 non-tls-behavior"
 }
 
@@ -748,7 +796,7 @@ case10() {
     fa0=$(main_stat fallback_attempts)
     ch0=$(main_stat cache_hits)
     cr0=$(main_stat cache_records)
-    pc0=$(proxy_count "$WORK/proxy_main.json" "$target")
+    pc0=$(proxy_count "$PROXY_MAIN" "$target")
     fb_req0=$(origin_field "$WORK/http_fallback.json" requests)
     body=$(curl -sS --max-time 3 "http://$target/case10-1")
     sleep 0.2
@@ -757,7 +805,7 @@ case10() {
     numeq "attempt1 fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa0 ))" 1
     numeq "attempt1 cache_records_delta" "$(( $(main_stat cache_records) - cr0 ))" 1
     numeq "attempt1 cache_hits_delta" "$(( $(main_stat cache_hits) - ch0 ))" 0
-    numeq "attempt1 proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 1
+    numeq "attempt1 proxy_target_count_delta" "$(( $(proxy_count "$PROXY_MAIN" "$target") - pc0 ))" 1
 
     local da1 ch1 fa1 body2
     da1=$(main_stat direct_attempts)
@@ -769,7 +817,7 @@ case10() {
     numeq "attempt2 direct_attempts_delta" "$(( $(main_stat direct_attempts) - da1 ))" 0
     numeq "attempt2 cache_hits_delta" "$(( $(main_stat cache_hits) - ch1 ))" 1
     numeq "attempt2 fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa1 ))" 1
-    numeq "attempt2 proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 2
+    numeq "attempt2 proxy_target_count_delta" "$(( $(proxy_count "$PROXY_MAIN" "$target") - pc0 ))" 2
 
     sleep 1.15
     local da2 ch2 fa2 cr2 body3
@@ -784,7 +832,7 @@ case10() {
     numeq "attempt3 cache_hits_delta" "$(( $(main_stat cache_hits) - ch2 ))" 0
     numeq "attempt3 fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa2 ))" 1
     numeq "attempt3 cache_records_delta" "$(( $(main_stat cache_records) - cr2 ))" 1
-    numeq "attempt3 proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 3
+    numeq "attempt3 proxy_target_count_delta" "$(( $(proxy_count "$PROXY_MAIN" "$target") - pc0 ))" 3
     numeq "fallback_origin_requests_delta" "$(( $(origin_field "$WORK/http_fallback.json" requests) - fb_req0 ))" 3
     record_case "10 cache-ttl-reprobe"
 }
@@ -797,13 +845,13 @@ case11() {
     acc0=$(main_stat accepted)
     direct0=$(main_stat direct_successes)
     pc_v6="[2001:db8:1::30]:18080"
-    local pc0=$(proxy_count "$WORK/proxy_main.json" "$pc_v6")
+    local pc0=$(proxy_count "$PROXY_MAIN" "$pc_v6")
     body=$(curl -sS --max-time 3 "http://$v6target/ipv6-direct")
     sleep_short
     eq "ipv6 direct body" "$body" "V6DIRECT_OK"
     numeq "ipv6 direct accepted_delta" "$(( $(main_stat accepted) - acc0 ))" 1
     numeq "ipv6 direct direct_successes_delta" "$(( $(main_stat direct_successes) - direct0 ))" 1
-    numeq "ipv6 direct proxy_target_count" "$(proxy_count "$WORK/proxy_main.json" "$pc_v6")" 0
+    numeq "ipv6 direct proxy_target_count" "$(proxy_count "$PROXY_MAIN" "$pc_v6")" 0
     numeq "ipv6 direct origin requests" "$(origin_field "$WORK/http_v6_direct.json" requests)" 1
 
     local fb=0 d_a0 d_c0 f_a0 fs0 req0
@@ -819,8 +867,8 @@ case11() {
     numeq "ipv6 fallback direct_connect_failures_delta" "$(( $(main_stat direct_connect_failures) - d_c0 ))" 1
     numeq "ipv6 fallback fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - f_a0 ))" 1
     numeq "ipv6 fallback fallback_successes_delta" "$(( $(main_stat fallback_successes) - fs0 ))" 1
-    numeq "ipv6 fallback proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$pc_v6") - pc0 ))" 1
-    numge "ipv6 fallback proxy_target_c2o" "$(proxy_c2o "$WORK/proxy_main.json" "$pc_v6")" 1
+    numeq "ipv6 fallback proxy_target_count_delta" "$(( $(proxy_count "$PROXY_MAIN" "$pc_v6") - pc0 ))" 1
+    numge "ipv6 fallback proxy_target_c2o" "$(proxy_c2o "$PROXY_MAIN" "$pc_v6")" 1
     numeq "ipv6 fallback origin requests_delta" "$(( $(origin_field "$WORK/http_v6_fallback.json" requests) - req0 ))" 1
     record_case "11 ipv4-ipv6"
 }
@@ -832,7 +880,7 @@ case12() {
     acc0=$(main_stat accepted)
     da0=$(main_stat direct_attempts)
     direct0=$(main_stat direct_successes)
-    pc0=$(proxy_count "$WORK/proxy_main.json")
+    pc0=$(proxy_count "$PROXY_MAIN")
     body=$(curl -sS --max-time 3 "http://198.51.100.99:18080/bypass")
     sleep_short
     eq "bypass cidr body" "$body" "BYPASS_OK"
@@ -850,7 +898,7 @@ case12() {
     numeq "bypass port accepted_delta" "$(( $(main_stat accepted) - acc1 ))" 0
     numeq "bypass port direct_attempts_delta" "$(( $(main_stat direct_attempts) - da1 ))" 0
     numeq "bypass port origin requests" "$(origin_field "$WORK/http_bypass_port.json" requests)" 1
-    numeq "bypass rules proxy_connect_total" "$(proxy_count "$WORK/proxy_main.json")" "$pc0"
+    numeq "bypass rules proxy_connect_total" "$(proxy_count "$PROXY_MAIN")" "$pc0"
 
     local acc2 body
     acc2=$(main_stat accepted)
@@ -872,7 +920,7 @@ case12() {
     acc4=$(main_stat accepted)
     nr0=$(main_stat non_redirected)
     da4=$(main_stat direct_attempts)
-    pc_before=$(proxy_count "$WORK/proxy_main.json")
+    pc_before=$(proxy_count "$PROXY_MAIN")
     curl -sS --max-time 1 "http://127.0.0.1:17890/self-listener" >/dev/null 2>&1 || true
     sleep_short
     numeq "bypass self listener accepted_delta" "$(( $(main_stat accepted) - acc4 ))" 1
@@ -884,7 +932,7 @@ case12() {
     curl -sS --max-time 1 "http://127.0.0.1:17891/fallback-listener" >/dev/null 2>&1 || true
     sleep_short
     numeq "bypass fallback listener accepted_delta" "$(( $(main_stat accepted) - acc5 ))" 0
-    numeq "bypass fallback listener connect_requests_delta" "$(( $(proxy_count "$WORK/proxy_main.json") - pc_before ))" 0
+    numeq "bypass fallback listener connect_requests_delta" "$(( $(proxy_count "$PROXY_MAIN") - pc_before ))" 0
 
     local rules
     rules=$(nft list table inet shadowpass 2>&1)
@@ -918,7 +966,7 @@ case13() {
     direct0=$(main_stat direct_successes)
     direct_req0=$(origin_field "$WORK/http_direct.json" requests)
     fb_req0=$(origin_field "$WORK/http_fallback.json" requests)
-    pc0=$(proxy_count "$WORK/proxy_main.json" "198.51.100.30:18080")
+    pc0=$(proxy_count "$PROXY_MAIN" "198.51.100.30:18080")
     half0=$(main_stat half_closes)
     local jobs=() p
     for i in $(seq 1 12); do
@@ -943,7 +991,7 @@ case13() {
     sleep 0.4
     numeq "direct concurrency requests_delta" "$(( $(origin_field "$WORK/http_direct.json" requests) - direct_req0 ))" 12
     numeq "fallback concurrency requests_delta" "$(( $(origin_field "$WORK/http_fallback.json" requests) - fb_req0 ))" 12
-    local proxy_delta=$(( $(proxy_count "$WORK/proxy_main.json" "198.51.100.30:18080") - pc0 ))
+    local proxy_delta=$(( $(proxy_count "$PROXY_MAIN" "198.51.100.30:18080") - pc0 ))
     numeq "fallback concurrency proxy_target_delta" "$proxy_delta" 12
 
     timeout 10 python3 - "198.51.100.10" 18080 <<'PY' || case_fail "early-close clients failed or hung"
@@ -1112,7 +1160,7 @@ level = "info"
 log_targets = false
 
 [control]
-socket_path = "$WORK/control3.sock"
+socket_path = "$WORK/control3/control3.sock"
 EOF
     install_json=$("$SP_BIN" --config "$cfg3" firewall install 2>"$WORK/case15-install.err")
     if [[ $? -ne 0 ]]; then
@@ -1157,7 +1205,7 @@ EOF
         fi
         after=$(nft -j list table inet shadowpass_drift 2>/dev/null | jq -S . | sha256sum)
         eq "table unchanged after refused reinstall" "$after" "$before"
-        if [[ -e "$WORK/control3.sock" ]]; then
+        if [[ -e "$WORK/control3/control3.sock" ]]; then
             case_fail "firewall CLI drift refusal touched control socket"
         fi
         nft delete table inet shadowpass_drift 2>/dev/null
@@ -1196,6 +1244,67 @@ case16() {
     record_case "16 uid-exclusion-real-traffic"
 }
 
+# --- case 17: fallback proxy outbound to a captured target is excluded by UID
+case17() {
+    CASE_FAILED=0
+    local target="198.51.100.30:18091"
+    local acc0 da0 dcf0 fa0 fs0 pt0 pc0 req0 body puid counter0 counter1
+    acc0=$(main_stat accepted)
+    da0=$(main_stat direct_attempts)
+    dcf0=$(main_stat direct_connect_failures)
+    fa0=$(main_stat fallback_attempts)
+    fs0=$(main_stat fallback_successes)
+    pt0=$(proxy_count "$PROXY_MAIN")
+    pc0=$(proxy_count "$PROXY_MAIN" "$target")
+    req0=$(origin_field "$WORK/http_proxy_target.json" requests)
+    counter0=$(skuid_return_counter)
+    if ! body=$(curl -sS --max-time 5 "http://$target/case17-proxy-outbound-excluded" 2>&1); then
+        case_fail "case17 curl failed: $body"
+    fi
+    sleep_short
+    eq "case17 body" "$body" "PROXY_TARGET_OK"
+    numeq "case17 accepted_delta" "$(( $(main_stat accepted) - acc0 ))" 1
+    numeq "case17 direct_attempts_delta" "$(( $(main_stat direct_attempts) - da0 ))" 1
+    numeq "case17 direct_connect_failures_delta" "$(( $(main_stat direct_connect_failures) - dcf0 ))" 1
+    numeq "case17 fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa0 ))" 1
+    numeq "case17 fallback_successes_delta" "$(( $(main_stat fallback_successes) - fs0 ))" 1
+    numeq "case17 proxy_connect_total_delta" "$(( $(proxy_count "$PROXY_MAIN") - pt0 ))" 1
+    numeq "case17 proxy_target_delta" "$(( $(proxy_count "$PROXY_MAIN" "$target") - pc0 ))" 1
+    numeq "case17 origin_requests_delta" "$(( $(origin_field "$WORK/http_proxy_target.json" requests) - req0 ))" 1
+    numge "case17 proxy_target_bytes" "$(proxy_c2o "$PROXY_MAIN" "$target")" 1
+    counter1=$(skuid_return_counter)
+    numge "case17 skuid_return_counter_delta" "$(( counter1 - counter0 ))" 1
+    puid=$(awk '/^Uid:/{print $2}' "/proc/$PROXY_PID/status" 2>/dev/null || echo "")
+    numeq "case17 proxy_uid" "$puid" "1000"
+    record_case "17 fallback-proxy-outbound-not-recaptured"
+}
+
+# Bounded negative validation: proxy deliberately runs as uid 0 so its outbound
+# connection to the captured target is re-captured by the listener exactly once
+# (no recursive storm because the nested direct connect succeeds).
+negative_proxy_exclusion_check() {
+    local acc0 body rc=0 delta puid
+    acc0=$(main_stat accepted)
+    body=$(timeout 5 curl -sS --max-time 3 "http://198.51.100.30:18091/negative-proxy-exclude" 2>&1) || rc=$?
+    sleep 0.3
+    delta=$(( $(main_stat accepted) - acc0 ))
+    puid=$(awk '/^Uid:/{print $2}' "/proc/$PROXY_PID/status" 2>/dev/null || echo "")
+    echo "NEGATIVE-PROOF: proxy_uid=${puid:-unknown} no_exclude_match accepted_delta=$delta curl_rc=$rc body=$body"
+    if (( delta >= 2 )) && [[ "$body" == "PROXY_TARGET_OK" ]]; then
+        echo "NEGATIVE-PROOF PASS: without UID exclusion proxy outbound was re-captured by listener (accepted_delta=$delta); case17 accepted_delta=1 assertion would fail"
+        return 0
+    fi
+    echo "NEGATIVE-PROOF FAIL: expected recapture (accepted_delta>=2, body PROXY_TARGET_OK), got accepted_delta=$delta body=$body"
+    return 1
+}
+
+if [[ "${SP_E2E_NEGATIVE_PROXY_EXCLUDE:-0}" == "1" ]]; then
+    if ! negative_proxy_exclusion_check; then
+        exit 1
+    fi
+    exit 0
+fi
+
 case1
 case2
 case3
@@ -1213,8 +1322,10 @@ case14
 case15
 if [[ "${SP_E2E_UID_MAP:-0}" == "1" ]]; then
     case16
+    case17
 else
     UID_SKIPPED=1
+    PROXY_UID_SKIPPED=1
 fi
 
 # --- daemon SIGTERM cleanup check -----------------------------------------
@@ -1235,7 +1346,7 @@ else
     echo "PASS cleanup-sigterm-removes-table"
     PASS=$((PASS + 1))
 fi
-if [[ -e "$WORK/control.sock" ]]; then
+if [[ -e "$WORK/control/control.sock" ]]; then
     echo "FAIL cleanup-removes-control-socket"
     FAIL=$((FAIL + 1))
     FAILED_NAMES+=("cleanup-removes-control-socket")
@@ -1253,6 +1364,10 @@ fi
 SKIP_OPTIONAL=$((SKIP_OPTIONAL + 1))
 if [[ "${UID_SKIPPED:-0}" == "1" ]]; then
     echo "SKIP optional-uid-exclusion: ${SP_E2E_UID_SKIP_REASON:-second UID mapping unavailable}"
+    SKIP_OPTIONAL=$((SKIP_OPTIONAL + 1))
+fi
+if [[ "${PROXY_UID_SKIPPED:-0}" == "1" ]]; then
+    echo "SKIP optional-proxy-uid-exclusion: ${SP_E2E_UID_SKIP_REASON:-second UID mapping unavailable}"
     SKIP_OPTIONAL=$((SKIP_OPTIONAL + 1))
 fi
 echo "SKIP optional-cgroup-exclusion: cgroup exclusion is not implemented in this MVP (skuid and SO_MARK only)"

@@ -1,0 +1,2 @@
+NEGATIVE-PROOF: proxy_uid=0 no_exclude_match accepted_delta=2 curl_rc=0 body=PROXY_TARGET_OK
+NEGATIVE-PROOF PASS: without UID exclusion proxy outbound was re-captured by listener (accepted_delta=2); case17 accepted_delta=1 assertion would fail
