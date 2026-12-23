@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::config::{builtin_exclude_cidrs, Config, PriorityConfig, MANAGED_COMMENT};
 use crate::platform::linux::SELF_MARK;
 
-pub const MIN_ALLOWED_PRIORITY_EXCLUSIVE: i32 = -150;
+pub const KERNEL_NAT_PRIORITY_FLOOR_EXCLUSIVE: i32 = -200;
 pub const MAX_ALLOWED_PRIORITY_EXCLUSIVE: i32 = 0;
 pub const PREFERRED_PRIORITY: i32 = -100;
 
@@ -26,19 +26,23 @@ pub enum FirewallError {
         table: String,
         comment: Option<String>,
     },
-    #[error("unsafe output chain priority {requested}: occupied={occupied:?}, mihomo={mihomo:?}")]
+    #[error("unsafe output chain priority {requested} (must be > lower bound {lower_bound}, < 0, unoccupied, and earlier than mihomo): occupied={occupied:?}, mihomo={mihomo:?}")]
     UnsafePriority {
         requested: i32,
+        lower_bound: i32,
         occupied: Vec<i32>,
         mihomo: Option<i32>,
     },
-    #[error("no safe output chain priority available: occupied={occupied:?}, mihomo={mihomo:?}")]
+    #[error("no safe output chain priority available (must be > lower bound {lower_bound}, < 0, unoccupied, and earlier than mihomo): occupied={occupied:?}, mihomo={mihomo:?}")]
     NoSafePriority {
+        lower_bound: i32,
         occupied: Vec<i32>,
         mihomo: Option<i32>,
     },
     #[error("read-back verification failed: {0}")]
     ReadBack(String),
+    #[error("table {table} structure does not match shadowpass ownership: {detail}")]
+    StructureMismatch { table: String, detail: String },
 }
 
 #[derive(Debug, Clone)]
@@ -89,12 +93,54 @@ pub struct BaseChainInfo {
     pub hook: String,
     pub prio: i32,
     pub is_mihomo: bool,
+    pub chain_type: Option<String>,
+    pub policy: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChainDetail {
+    pub family: String,
+    pub table: String,
+    pub name: String,
+    pub chain_type: Option<String>,
+    pub hook: Option<String>,
+    pub prio: Option<i32>,
+    pub policy: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum RuleDescriptor {
+    MarkReturn(u32),
+    UidReturn(u32),
+    DaddrReturn(String),
+    DportReturn(u16),
+    AddrPortReturn {
+        addr: String,
+        port: u16,
+    },
+    Redirect {
+        addr: Option<String>,
+        port: u16,
+        to_port: u16,
+        comment: Option<String>,
+    },
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuleInfo {
+    pub family: String,
+    pub table: String,
+    pub chain: String,
+    pub descriptor: RuleDescriptor,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct RulesetSnapshot {
     pub tables: Vec<TableRef>,
+    pub all_chains: Vec<ChainDetail>,
     pub output_chains: Vec<BaseChainInfo>,
+    pub rules: Vec<RuleInfo>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -117,6 +163,7 @@ pub struct FirewallCheck {
     pub comment: Option<String>,
     pub planned_priority: Option<i32>,
     pub priority_error: Option<String>,
+    pub priority_lower_bound: i32,
     pub occupied_output_priorities: Vec<i32>,
     pub mihomo_output_priority: Option<i32>,
     pub output_chains: Vec<BaseChainInfo>,
@@ -218,11 +265,6 @@ pub fn parse_ruleset_json(text: &str) -> Result<RulesetSnapshot, FirewallError> 
                 comment,
             });
         } else if let Some(c) = item.get("chain") {
-            let hook = c.get("hook").and_then(|v| v.as_str());
-            let prio = c.get("prio").and_then(|v| v.as_i64());
-            let (Some(hook), Some(prio)) = (hook, prio) else {
-                continue;
-            };
             let family = c
                 .get("family")
                 .and_then(|v| v.as_str())
@@ -238,28 +280,265 @@ pub fn parse_ruleset_json(text: &str) -> Result<RulesetSnapshot, FirewallError> 
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let table_comment = snap
-                .tables
-                .iter()
-                .find(|t| t.family == family && t.name == table)
-                .and_then(|t| t.comment.as_deref())
-                .unwrap_or("");
-            let is_mihomo =
-                is_mihomo_name(&table) || is_mihomo_name(&name) || is_mihomo_name(table_comment);
-            let prio = i32::try_from(prio).map_err(|_| {
-                FirewallError::BadRulesetJson("priority out of i32 range".to_string())
-            })?;
-            snap.output_chains.push(BaseChainInfo {
+            if family.is_empty() || table.is_empty() || name.is_empty() {
+                continue;
+            }
+            let chain_type = c
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let hook = c
+                .get("hook")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let prio = match c.get("prio").and_then(|v| v.as_i64()) {
+                Some(raw) => Some(i32::try_from(raw).map_err(|_| {
+                    FirewallError::BadRulesetJson("priority out of i32 range".to_string())
+                })?),
+                None => None,
+            };
+            let policy = c
+                .get("policy")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            snap.all_chains.push(ChainDetail {
+                family: family.clone(),
+                table: table.clone(),
+                name: name.clone(),
+                chain_type: chain_type.clone(),
+                hook: hook.clone(),
+                prio,
+                policy: policy.clone(),
+            });
+            if let (Some(hook), Some(prio)) = (hook, prio) {
+                let table_comment = snap
+                    .tables
+                    .iter()
+                    .find(|t| t.family == family && t.name == table)
+                    .and_then(|t| t.comment.as_deref())
+                    .unwrap_or("");
+                let is_mihomo = is_mihomo_name(&table)
+                    || is_mihomo_name(&name)
+                    || is_mihomo_name(table_comment);
+                snap.output_chains.push(BaseChainInfo {
+                    family,
+                    table,
+                    name,
+                    hook,
+                    prio,
+                    is_mihomo,
+                    chain_type,
+                    policy,
+                });
+            }
+        } else if let Some(r) = item.get("rule") {
+            let family = r
+                .get("family")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let table = r
+                .get("table")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let chain = r
+                .get("chain")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if family.is_empty() || table.is_empty() || chain.is_empty() {
+                continue;
+            }
+            let expr = r.get("expr").cloned().unwrap_or(serde_json::Value::Null);
+            let comment = r.get("comment").and_then(|v| v.as_str());
+            snap.rules.push(RuleInfo {
                 family,
                 table,
-                name,
-                hook: hook.to_string(),
-                prio,
-                is_mihomo,
+                chain,
+                descriptor: descriptor_from_expr(&expr, comment),
             });
         }
     }
     Ok(snap)
+}
+
+fn normalize_cidr_text(text: &str) -> String {
+    if text.contains('/') {
+        return text.to_string();
+    }
+    match text.parse::<IpAddr>() {
+        Ok(IpAddr::V4(addr)) => format!("{addr}/32"),
+        Ok(IpAddr::V6(addr)) => format!("{addr}/128"),
+        Err(_) => text.to_string(),
+    }
+}
+
+fn prefix_to_string(value: &serde_json::Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(normalize_cidr_text(text));
+    }
+    let prefix = value.get("prefix")?;
+    let addr = prefix.get("addr")?.as_str()?;
+    let len = prefix.get("len")?.as_u64()?;
+    Some(normalize_cidr_text(&format!("{addr}/{len}")))
+}
+
+fn parse_net_text(text: &str) -> Option<IpNet> {
+    match text.parse::<IpNet>() {
+        Ok(net) => Some(net),
+        Err(_) => text.parse::<IpAddr>().ok().map(IpNet::from),
+    }
+}
+
+fn addr_text_eq(left: &str, right: &str) -> bool {
+    match (parse_net_text(left), parse_net_text(right)) {
+        (Some(a), Some(b)) => a == b,
+        _ => left == right,
+    }
+}
+
+fn descriptors_equivalent(expected: &RuleDescriptor, actual: &RuleDescriptor) -> bool {
+    match (expected, actual) {
+        (RuleDescriptor::DaddrReturn(e), RuleDescriptor::DaddrReturn(a)) => addr_text_eq(e, a),
+        (
+            RuleDescriptor::AddrPortReturn { addr: e, port: ep },
+            RuleDescriptor::AddrPortReturn { addr: a, port: ap },
+        ) => ep == ap && addr_text_eq(e, a),
+        (
+            RuleDescriptor::Redirect {
+                addr: e,
+                port: ep,
+                to_port: et,
+                comment: ec,
+            },
+            RuleDescriptor::Redirect {
+                addr: a,
+                port: ap,
+                to_port: at,
+                comment: ac,
+            },
+        ) => {
+            ep == ap
+                && et == at
+                && ec == ac
+                && match (e, a) {
+                    (Some(e), Some(a)) => addr_text_eq(e, a),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
+        (e, a) => e == a,
+    }
+}
+
+fn descriptor_from_expr(expr: &serde_json::Value, comment: Option<&str>) -> RuleDescriptor {
+    let mut mark: Option<u32> = None;
+    let mut skuid: Option<u32> = None;
+    let mut daddr: Option<String> = None;
+    let mut dport: Option<u16> = None;
+    let mut redirect: Option<u16> = None;
+    let mut is_return = false;
+    let mut other = false;
+    let Some(items) = expr.as_array() else {
+        return RuleDescriptor::Other(serde_json::to_string(expr).unwrap_or_default());
+    };
+    for item in items {
+        if item.get("counter").is_some() {
+            continue;
+        }
+        if item.get("return").is_some() {
+            is_return = true;
+            continue;
+        }
+        if let Some(r) = item.get("redirect") {
+            redirect = r
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok());
+            continue;
+        }
+        let Some(m) = item.get("match") else {
+            other = true;
+            continue;
+        };
+        let op = m.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        let left = m.get("left");
+        let right = m.get("right");
+        if op != "==" || left.is_none() || right.is_none() {
+            other = true;
+            continue;
+        }
+        let left = left.unwrap_or(&serde_json::Value::Null);
+        let right = right.unwrap_or(&serde_json::Value::Null);
+        if let Some(meta) = left.get("meta") {
+            let key = meta.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let number = right.as_u64().or_else(|| right.as_i64().map(|n| n as u64));
+            match key {
+                "mark" => match number.and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) => mark = Some(n),
+                    None => other = true,
+                },
+                "skuid" => match number.and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) => skuid = Some(n),
+                    None => other = true,
+                },
+                _ => other = true,
+            }
+            continue;
+        }
+        if let Some(payload) = left.get("payload") {
+            let protocol = payload
+                .get("protocol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let field = payload.get("field").and_then(|v| v.as_str()).unwrap_or("");
+            if field == "daddr" && matches!(protocol, "ip" | "ip6") {
+                match prefix_to_string(right) {
+                    Some(addr) => daddr = Some(addr),
+                    None => other = true,
+                }
+                continue;
+            }
+            if field == "dport" && protocol == "tcp" {
+                match right.as_u64().and_then(|n| u16::try_from(n).ok()) {
+                    Some(port) => dport = Some(port),
+                    None => other = true,
+                }
+                continue;
+            }
+        }
+        other = true;
+    }
+    let raw = serde_json::to_string(expr).unwrap_or_default();
+    if other {
+        return RuleDescriptor::Other(raw);
+    }
+    if is_return && redirect.is_none() {
+        return match (mark, skuid, daddr, dport) {
+            (Some(m), None, None, None) => RuleDescriptor::MarkReturn(m),
+            (None, Some(u), None, None) => RuleDescriptor::UidReturn(u),
+            (None, None, Some(a), None) => RuleDescriptor::DaddrReturn(a),
+            (None, None, None, Some(p)) => RuleDescriptor::DportReturn(p),
+            (None, None, Some(a), Some(p)) => RuleDescriptor::AddrPortReturn { addr: a, port: p },
+            _ => RuleDescriptor::Other(raw),
+        };
+    }
+    if let Some(to_port) = redirect {
+        if !is_return && mark.is_none() && skuid.is_none() && diport_valid(dport) {
+            return RuleDescriptor::Redirect {
+                addr: daddr,
+                port: dport.unwrap_or(0),
+                to_port,
+                comment: comment.map(|s| s.to_string()),
+            };
+        }
+    }
+    RuleDescriptor::Other(raw)
+}
+
+fn diport_valid(port: Option<u16>) -> bool {
+    port.is_some()
 }
 
 pub fn parse_legacy_save_output(text: &str) -> LegacyInfo {
@@ -339,8 +618,39 @@ pub fn output_priorities_ignoring(
     (occupied_vec, mihomo)
 }
 
-pub fn priority_is_safe(candidate: i32, occupied: &[i32], mihomo: Option<i32>) -> bool {
-    candidate > MIN_ALLOWED_PRIORITY_EXCLUSIVE
+pub fn priority_lower_bound_exclusive(
+    snap: &RulesetSnapshot,
+    legacy: &LegacyInfo,
+    ignore_owned_table: Option<&str>,
+) -> i32 {
+    let is_ignored = |c: &BaseChainInfo| {
+        ignore_owned_table
+            .map(|t| c.family == "inet" && c.table == t)
+            .unwrap_or(false)
+    };
+    let mut lower_bound = KERNEL_NAT_PRIORITY_FLOOR_EXCLUSIVE;
+    for c in snap
+        .output_chains
+        .iter()
+        .filter(|c| c.hook == "output" && !is_ignored(c) && !c.is_mihomo)
+    {
+        if c.chain_type.as_deref() == Some("route") && c.prio < 0 && c.prio > lower_bound {
+            lower_bound = c.prio;
+        }
+    }
+    if legacy.nat_output_has_rules && lower_bound < -100 {
+        lower_bound = -100;
+    }
+    lower_bound
+}
+
+pub fn priority_is_safe(
+    candidate: i32,
+    occupied: &[i32],
+    mihomo: Option<i32>,
+    lower_bound: i32,
+) -> bool {
+    candidate > lower_bound
         && candidate < MAX_ALLOWED_PRIORITY_EXCLUSIVE
         && !occupied.contains(&candidate)
         && mihomo.map(|m| candidate < m).unwrap_or(true)
@@ -350,14 +660,16 @@ pub fn resolve_priority(
     requested: &PriorityConfig,
     occupied: &[i32],
     mihomo: Option<i32>,
+    lower_bound: i32,
 ) -> Result<i32, FirewallError> {
     match requested {
         PriorityConfig::Fixed(p) => {
-            if priority_is_safe(*p, occupied, mihomo) {
+            if priority_is_safe(*p, occupied, mihomo, lower_bound) {
                 Ok(*p)
             } else {
                 Err(FirewallError::UnsafePriority {
                     requested: *p,
+                    lower_bound,
                     occupied: occupied.to_vec(),
                     mihomo,
                 })
@@ -365,16 +677,17 @@ pub fn resolve_priority(
         }
         PriorityConfig::Named(_) => {
             let mut candidates = vec![PREFERRED_PRIORITY];
-            for d in 1..=149 {
+            for d in 1..=199 {
                 candidates.push(PREFERRED_PRIORITY - d);
                 candidates.push(PREFERRED_PRIORITY + d);
             }
             for c in candidates {
-                if priority_is_safe(c, occupied, mihomo) {
+                if priority_is_safe(c, occupied, mihomo, lower_bound) {
                     return Ok(c);
                 }
             }
             Err(FirewallError::NoSafePriority {
+                lower_bound,
                 occupied: occupied.to_vec(),
                 mihomo,
             })
@@ -399,42 +712,14 @@ pub fn table_ownership(snap: &RulesetSnapshot, table: &str) -> (TableOwnership, 
     }
 }
 
-fn ip_rule_prefix(ip: IpAddr) -> &'static str {
-    match ip {
-        IpAddr::V4(_) => "ip daddr",
-        IpAddr::V6(_) => "ip6 daddr",
-    }
-}
-
-pub fn gen_ruleset(spec: &FirewallSpec, priority: i32, replace_existing: bool) -> String {
-    let mut s = String::new();
-    if replace_existing {
-        s.push_str(&format!("delete table inet {}\n", spec.table));
-    }
-    s.push_str(&format!(
-        "add table inet {} {{ comment \"{}\"; }}\n",
-        spec.table, MANAGED_COMMENT
-    ));
-    s.push_str(&format!(
-        "add chain inet {} {} {{ type nat hook output priority {}; policy accept; }}\n",
-        spec.table, spec.chain, priority
-    ));
-
-    let mut line = |body: String| {
-        s.push_str(&format!(
-            "add rule inet {} {} {}\n",
-            spec.table, spec.chain, body
-        ));
-    };
-
-    line(format!("meta mark 0x{:x} counter return", SELF_MARK));
+pub fn expected_rules(spec: &FirewallSpec) -> Vec<RuleDescriptor> {
+    let mut rules = vec![RuleDescriptor::MarkReturn(SELF_MARK)];
     let mut uids = spec.exclude_uids.clone();
     uids.sort_unstable();
     uids.dedup();
     for uid in uids {
-        line(format!("meta skuid {uid} counter return"));
+        rules.push(RuleDescriptor::UidReturn(uid));
     }
-
     let mut excludes: Vec<IpNet> = builtin_exclude_cidrs();
     excludes.extend(spec.exclude_cidrs.iter().copied());
     let mut seen = HashSet::new();
@@ -442,13 +727,8 @@ pub fn gen_ruleset(spec: &FirewallSpec, priority: i32, replace_existing: bool) -
         if !seen.insert(cidr) {
             continue;
         }
-        line(format!(
-            "{} {} counter return",
-            ip_rule_prefix(cidr.addr()),
-            cidr
-        ));
+        rules.push(RuleDescriptor::DaddrReturn(cidr.to_string()));
     }
-
     let mut port_excludes: Vec<u16> = Vec::new();
     port_excludes.push(spec.listen_port);
     port_excludes.push(spec.upstream.port());
@@ -456,37 +736,31 @@ pub fn gen_ruleset(spec: &FirewallSpec, priority: i32, replace_existing: bool) -
     port_excludes.sort_unstable();
     port_excludes.dedup();
     for port in port_excludes {
-        line(format!("tcp dport {port} counter return"));
+        rules.push(RuleDescriptor::DportReturn(port));
     }
-
-    line(format!(
-        "{} {} tcp dport {} counter return",
-        ip_rule_prefix(spec.listen_v4.ip()),
-        spec.listen_v4.ip(),
-        spec.listen_v4.port()
-    ));
-    line(format!(
-        "{} {} tcp dport {} counter return",
-        ip_rule_prefix(spec.listen_v6.ip()),
-        spec.listen_v6.ip(),
-        spec.listen_v6.port()
-    ));
-    line(format!(
-        "{} {} tcp dport {} counter return",
-        ip_rule_prefix(spec.upstream.ip()),
-        spec.upstream.ip(),
-        spec.upstream.port()
-    ));
-
+    rules.push(RuleDescriptor::AddrPortReturn {
+        addr: spec.listen_v4.ip().to_string(),
+        port: spec.listen_v4.port(),
+    });
+    rules.push(RuleDescriptor::AddrPortReturn {
+        addr: spec.listen_v6.ip().to_string(),
+        port: spec.listen_v6.port(),
+    });
+    rules.push(RuleDescriptor::AddrPortReturn {
+        addr: spec.upstream.ip().to_string(),
+        port: spec.upstream.port(),
+    });
     let mut capture_ports = spec.capture_ports.clone();
     capture_ports.sort_unstable();
     capture_ports.dedup();
     if spec.capture_cidrs.is_empty() {
         for port in &capture_ports {
-            line(format!(
-                "tcp dport {} counter redirect to :{} comment \"capture\"",
-                port, spec.listen_port
-            ));
+            rules.push(RuleDescriptor::Redirect {
+                addr: None,
+                port: *port,
+                to_port: spec.listen_port,
+                comment: Some("capture".to_string()),
+            });
         }
     } else {
         let mut cidrs: Vec<IpNet> = spec.capture_cidrs.clone();
@@ -494,17 +768,90 @@ pub fn gen_ruleset(spec: &FirewallSpec, priority: i32, replace_existing: bool) -
         cidrs.dedup();
         for cidr in &cidrs {
             for port in &capture_ports {
-                line(format!(
-                    "{} {} tcp dport {} counter redirect to :{} comment \"capture\"",
-                    ip_rule_prefix(cidr.addr()),
-                    cidr,
-                    port,
-                    spec.listen_port
-                ));
+                rules.push(RuleDescriptor::Redirect {
+                    addr: Some(cidr.to_string()),
+                    port: *port,
+                    to_port: spec.listen_port,
+                    comment: Some("capture".to_string()),
+                });
             }
         }
     }
-    s
+    rules
+}
+
+fn ip_prefix_for_text(address: &str) -> &'static str {
+    let host = address.split('/').next().unwrap_or(address);
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(_)) => "ip6 daddr",
+        _ => "ip daddr",
+    }
+}
+
+fn render_rule_script(rule: &RuleDescriptor) -> Option<String> {
+    match rule {
+        RuleDescriptor::MarkReturn(mark) => Some(format!("meta mark 0x{mark:x} counter return")),
+        RuleDescriptor::UidReturn(uid) => Some(format!("meta skuid {uid} counter return")),
+        RuleDescriptor::DaddrReturn(addr) => Some(format!(
+            "{} {} counter return",
+            ip_prefix_for_text(addr),
+            addr
+        )),
+        RuleDescriptor::DportReturn(port) => Some(format!("tcp dport {port} counter return")),
+        RuleDescriptor::AddrPortReturn { addr, port } => Some(format!(
+            "{} {} tcp dport {} counter return",
+            ip_prefix_for_text(addr),
+            addr,
+            port
+        )),
+        RuleDescriptor::Redirect {
+            addr,
+            port,
+            to_port,
+            comment,
+        } => {
+            let comment = comment.as_deref().unwrap_or("capture");
+            match addr {
+                Some(addr) => Some(format!(
+                    "{} {} tcp dport {} counter redirect to :{} comment \"{}\"",
+                    ip_prefix_for_text(addr),
+                    addr,
+                    port,
+                    to_port,
+                    comment
+                )),
+                None => Some(format!(
+                    "tcp dport {} counter redirect to :{} comment \"{}\"",
+                    port, to_port, comment
+                )),
+            }
+        }
+        RuleDescriptor::Other(_) => None,
+    }
+}
+
+pub fn gen_ruleset(spec: &FirewallSpec, priority: i32, replace_existing: bool) -> String {
+    let mut script = String::new();
+    if replace_existing {
+        script.push_str(&format!("delete table inet {}\n", spec.table));
+    }
+    script.push_str(&format!(
+        "add table inet {} {{ comment \"{}\"; }}\n",
+        spec.table, MANAGED_COMMENT
+    ));
+    script.push_str(&format!(
+        "add chain inet {} {} {{ type nat hook output priority {}; policy accept; }}\n",
+        spec.table, spec.chain, priority
+    ));
+    for rule in expected_rules(spec) {
+        if let Some(body) = render_rule_script(&rule) {
+            script.push_str(&format!(
+                "add rule inet {} {} {}\n",
+                spec.table, spec.chain, body
+            ));
+        }
+    }
+    script
 }
 
 fn apply_script(script: &str, context: &str) -> Result<(), FirewallError> {
@@ -513,6 +860,98 @@ fn apply_script(script: &str, context: &str) -> Result<(), FirewallError> {
         return Err(FirewallError::NftFailed {
             code,
             stderr: format!("{context}: {}", stderr.trim()),
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_table_structure(
+    snap: &RulesetSnapshot,
+    spec: &FirewallSpec,
+    expected_priority: Option<i32>,
+) -> Result<(), FirewallError> {
+    let chains: Vec<&ChainDetail> = snap
+        .all_chains
+        .iter()
+        .filter(|c| c.family == "inet" && c.table == spec.table)
+        .collect();
+    if chains.len() != 1 {
+        return Err(FirewallError::StructureMismatch {
+            table: spec.table.clone(),
+            detail: format!(
+                "expected exactly 1 chain, found {}: {:?}",
+                chains.len(),
+                chains.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+            ),
+        });
+    }
+    let chain = chains[0];
+    if chain.name != spec.chain
+        || chain.chain_type.as_deref() != Some("nat")
+        || chain.hook.as_deref() != Some("output")
+        || chain.policy.as_deref() != Some("accept")
+    {
+        return Err(FirewallError::StructureMismatch {
+            table: spec.table.clone(),
+            detail: format!(
+                "chain {:?} has unexpected shape name={} type={:?} hook={:?} policy={:?}",
+                chain.name, chain.name, chain.chain_type, chain.hook, chain.policy
+            ),
+        });
+    }
+    let actual_priority = chain.prio.ok_or_else(|| FirewallError::StructureMismatch {
+        table: spec.table.clone(),
+        detail: format!("chain {} has no base priority", chain.name),
+    })?;
+    if let Some(expected) = expected_priority {
+        if actual_priority != expected {
+            return Err(FirewallError::StructureMismatch {
+                table: spec.table.clone(),
+                detail: format!(
+                    "chain {} priority is {actual_priority}, expected {expected}",
+                    chain.name
+                ),
+            });
+        }
+    }
+    let rules: Vec<&RuleInfo> = snap
+        .rules
+        .iter()
+        .filter(|r| r.family == "inet" && r.table == spec.table)
+        .collect();
+    for rule in &rules {
+        if rule.chain != spec.chain {
+            return Err(FirewallError::StructureMismatch {
+                table: spec.table.clone(),
+                detail: format!(
+                    "rule found in unexpected chain {:?} (expected {:?})",
+                    rule.chain, spec.chain
+                ),
+            });
+        }
+    }
+    let actual: Vec<RuleDescriptor> = rules.iter().map(|r| r.descriptor.clone()).collect();
+    let expected = expected_rules(spec);
+    if actual.len() != expected.len()
+        || !actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(a, e)| descriptors_equivalent(e, a))
+    {
+        let index = actual
+            .iter()
+            .zip(expected.iter())
+            .position(|(a, e)| !descriptors_equivalent(e, a))
+            .unwrap_or(actual.len().min(expected.len()));
+        return Err(FirewallError::StructureMismatch {
+            table: spec.table.clone(),
+            detail: format!(
+                "rule set differs at index {index}: expected {} rules, found {}; expected={:?} actual={:?}",
+                expected.len(),
+                actual.len(),
+                expected.get(index),
+                actual.get(index)
+            ),
         });
     }
     Ok(())
@@ -528,20 +967,7 @@ fn verify_after_install(spec: &FirewallSpec, priority: i32) -> Result<(), Firewa
             spec.table
         )));
     }
-    let chain = snap.output_chains.iter().find(|c| {
-        c.family == "inet" && c.table == spec.table && c.name == spec.chain && c.hook == "output"
-    });
-    match chain {
-        Some(c) if c.prio == priority => Ok(()),
-        Some(c) => Err(FirewallError::ReadBack(format!(
-            "chain {} has priority {}, expected {priority}",
-            spec.chain, c.prio
-        ))),
-        None => Err(FirewallError::ReadBack(format!(
-            "chain {} not found in table {} after install",
-            spec.chain, spec.table
-        ))),
-    }
+    validate_table_structure(&snap, spec, Some(priority))
 }
 
 pub fn probe_state() -> Result<(RulesetSnapshot, LegacyInfo), FirewallError> {
@@ -563,13 +989,15 @@ pub fn check_firewall(
         None
     };
     let (occupied, mihomo) = output_priorities_ignoring(&snap, &legacy, ignore_owned);
-    let plan = resolve_priority(requested, &occupied, mihomo);
+    let lower_bound = priority_lower_bound_exclusive(&snap, &legacy, ignore_owned);
+    let plan = resolve_priority(requested, &occupied, mihomo, lower_bound);
     Ok(FirewallCheck {
         table: spec.table.clone(),
         ownership,
         comment,
         planned_priority: plan.as_ref().ok().copied(),
         priority_error: plan.err().map(|e| e.to_string()),
+        priority_lower_bound: lower_bound,
         occupied_output_priorities: occupied,
         mihomo_output_priority: mihomo,
         output_chains: snap
@@ -594,17 +1022,36 @@ pub fn install_firewall(
             comment,
         });
     }
+    if ownership == TableOwnership::Owned {
+        validate_table_structure(&snap, spec, None)?;
+    }
     let ignore_owned = if ownership == TableOwnership::Owned {
         Some(spec.table.as_str())
     } else {
         None
     };
     let (occupied, mihomo) = output_priorities_ignoring(&snap, &legacy, ignore_owned);
-    let priority = resolve_priority(requested, &occupied, mihomo)?;
+    let lower_bound = priority_lower_bound_exclusive(&snap, &legacy, ignore_owned);
+    let priority = resolve_priority(requested, &occupied, mihomo, lower_bound)?;
     let replace_existing = ownership == TableOwnership::Owned;
     let script = gen_ruleset(spec, priority, replace_existing);
     apply_script(&script, "install")?;
-    verify_after_install(spec, priority)?;
+    if let Err(verify_error) = verify_after_install(spec, priority) {
+        let rollback = run_capture("nft", &["delete", "table", "inet", &spec.table], None);
+        return match rollback {
+            Ok((0, _, _)) => Err(FirewallError::ReadBack(format!(
+                "{verify_error}; rollback removed table {}",
+                spec.table
+            ))),
+            Ok((code, _, stderr)) => Err(FirewallError::ReadBack(format!(
+                "{verify_error}; rollback delete failed (exit {code}): {}",
+                stderr.trim()
+            ))),
+            Err(error) => Err(FirewallError::ReadBack(format!(
+                "{verify_error}; rollback delete exec failed: {error}"
+            ))),
+        };
+    }
     Ok(InstallReport {
         table: spec.table.clone(),
         priority,
@@ -613,7 +1060,11 @@ pub fn install_firewall(
     })
 }
 
-pub fn remove_firewall(table: &str) -> Result<RemoveReport, FirewallError> {
+pub fn remove_firewall(
+    spec: &FirewallSpec,
+    expected_priority: Option<i32>,
+) -> Result<RemoveReport, FirewallError> {
+    let table = spec.table.as_str();
     let json = list_ruleset_json()?;
     let snap = parse_ruleset_json(&json)?;
     let (ownership, comment) = table_ownership(&snap, table);
@@ -627,6 +1078,7 @@ pub fn remove_firewall(table: &str) -> Result<RemoveReport, FirewallError> {
             comment,
         }),
         TableOwnership::Owned => {
+            validate_table_structure(&snap, spec, expected_priority)?;
             let (code, _stdout, stderr) =
                 run_capture("nft", &["delete", "table", "inet", table], None)?;
             if code != 0 {
@@ -747,6 +1199,7 @@ mod tests {
             &PriorityConfig::Named(PRIORITY_AUTO.into()),
             &occupied,
             mihomo,
+            -150,
         )
         .unwrap();
         assert!(p < -110 && p > -150);
@@ -758,6 +1211,7 @@ mod tests {
             &PriorityConfig::Named(PRIORITY_AUTO.into()),
             &[-150, 0],
             None,
+            -150,
         )
         .unwrap();
         assert_eq!(p, PREFERRED_PRIORITY);
@@ -770,6 +1224,7 @@ mod tests {
             &PriorityConfig::Named(PRIORITY_AUTO.into()),
             &occupied,
             None,
+            -150,
         )
         .unwrap();
         assert_eq!(p, -99);
@@ -784,6 +1239,7 @@ mod tests {
             &PriorityConfig::Named(PRIORITY_AUTO.into()),
             &occupied,
             Some(-110),
+            -150,
         )
         .unwrap();
         assert!(p < -110 && p > -150);
@@ -796,6 +1252,7 @@ mod tests {
             &PriorityConfig::Named(PRIORITY_AUTO.into()),
             &occupied,
             None,
+            -150,
         )
         .unwrap_err();
         assert!(matches!(err, FirewallError::NoSafePriority { .. }));
@@ -804,21 +1261,23 @@ mod tests {
     #[test]
     fn fixed_priority_validation() {
         assert_eq!(
-            resolve_priority(&PriorityConfig::Fixed(-120), &[-100], None).unwrap(),
+            resolve_priority(&PriorityConfig::Fixed(-120), &[-100], None, -150).unwrap(),
             -120
         );
         for bad in [-150, 0, -200, 5, -100] {
-            let err = resolve_priority(&PriorityConfig::Fixed(bad), &[-100], None).unwrap_err();
+            let err =
+                resolve_priority(&PriorityConfig::Fixed(bad), &[-100], None, -150).unwrap_err();
             assert!(
                 matches!(err, FirewallError::UnsafePriority { .. }),
                 "bad={bad}"
             );
         }
         assert_eq!(
-            resolve_priority(&PriorityConfig::Fixed(-115), &[], Some(-110)).unwrap(),
+            resolve_priority(&PriorityConfig::Fixed(-115), &[], Some(-110), -150).unwrap(),
             -115
         );
-        let err = resolve_priority(&PriorityConfig::Fixed(-105), &[], Some(-110)).unwrap_err();
+        let err =
+            resolve_priority(&PriorityConfig::Fixed(-105), &[], Some(-110), -150).unwrap_err();
         assert!(matches!(err, FirewallError::UnsafePriority { .. }));
     }
 
@@ -861,6 +1320,146 @@ mod tests {
         assert!(script.contains("ip daddr 192.0.2.0/24 tcp dport 8080 counter redirect to :17890"));
         assert!(script.contains("ip6 daddr 2001:db8::/32 tcp dport 443 counter redirect to :17890"));
         assert!(!script.contains("flush ruleset"));
+    }
+
+    fn valid_snapshot_for(spec: &FirewallSpec, priority: i32) -> RulesetSnapshot {
+        let rules = expected_rules(spec)
+            .into_iter()
+            .map(|descriptor| RuleInfo {
+                family: "inet".into(),
+                table: spec.table.clone(),
+                chain: spec.chain.clone(),
+                descriptor,
+            })
+            .collect();
+        RulesetSnapshot {
+            tables: vec![TableRef {
+                family: "inet".into(),
+                name: spec.table.clone(),
+                comment: Some(crate::config::MANAGED_COMMENT.into()),
+            }],
+            output_chains: vec![BaseChainInfo {
+                family: "inet".into(),
+                table: spec.table.clone(),
+                name: spec.chain.clone(),
+                hook: "output".into(),
+                prio: priority,
+                is_mihomo: false,
+                chain_type: Some("nat".into()),
+                policy: Some("accept".into()),
+            }],
+            all_chains: vec![ChainDetail {
+                family: "inet".into(),
+                table: spec.table.clone(),
+                name: spec.chain.clone(),
+                chain_type: Some("nat".into()),
+                hook: Some("output".into()),
+                prio: Some(priority),
+                policy: Some("accept".into()),
+            }],
+            rules,
+        }
+    }
+
+    #[test]
+    fn structure_validation_rejects_external_chain_rule_and_priority_drift() {
+        let spec = spec();
+        let snap = valid_snapshot_for(&spec, -100);
+        assert!(validate_table_structure(&snap, &spec, Some(-100)).is_ok());
+
+        let mut extra_chain = snap.clone();
+        extra_chain.all_chains.push(ChainDetail {
+            family: "inet".into(),
+            table: spec.table.clone(),
+            name: "external".into(),
+            chain_type: Some("filter".into()),
+            hook: None,
+            prio: None,
+            policy: None,
+        });
+        assert!(matches!(
+            validate_table_structure(&extra_chain, &spec, Some(-100)),
+            Err(FirewallError::StructureMismatch { .. })
+        ));
+
+        let mut wrong_priority = snap.clone();
+        wrong_priority.all_chains[0].prio = Some(-99);
+        assert!(matches!(
+            validate_table_structure(&wrong_priority, &spec, Some(-100)),
+            Err(FirewallError::StructureMismatch { .. })
+        ));
+
+        let mut extra_rule = snap.clone();
+        extra_rule.rules.push(RuleInfo {
+            family: "inet".into(),
+            table: spec.table.clone(),
+            chain: spec.chain.clone(),
+            descriptor: RuleDescriptor::Other("redirect to :9999".into()),
+        });
+        assert!(matches!(
+            validate_table_structure(&extra_rule, &spec, Some(-100)),
+            Err(FirewallError::StructureMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn descriptor_equivalence_accepts_bare_host_addresses_from_nft() {
+        let spec = spec();
+        let mut snap = valid_snapshot_for(&spec, -100);
+        for rule in &mut snap.rules {
+            match &mut rule.descriptor {
+                RuleDescriptor::DaddrReturn(addr) if addr == "255.255.255.255/32" => {
+                    *addr = "255.255.255.255".into();
+                }
+                RuleDescriptor::AddrPortReturn { addr, .. } if addr == "127.0.0.1" => {
+                    *addr = "127.0.0.1/32".into();
+                }
+                _ => {}
+            }
+        }
+        assert!(validate_table_structure(&snap, &spec, Some(-100)).is_ok());
+        let json = serde_json::json!({
+            "nftables": [
+                {"table": {"family": "inet", "name": "shadowpass", "comment": "managed-by=shadowpass"}},
+                {"chain": {"family": "inet", "table": "shadowpass", "name": "output", "type": "nat", "hook": "output", "prio": -100, "policy": "accept"}},
+                {"rule": {"family": "inet", "table": "shadowpass", "chain": "output", "expr": [
+                    {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": "255.255.255.255"}},
+                    {"counter": {"packets": 0, "bytes": 0}},
+                    {"return": null}
+                ]}}
+            ]
+        });
+        let parsed = parse_ruleset_json(&json.to_string()).unwrap();
+        assert_eq!(
+            parsed.rules[0].descriptor,
+            RuleDescriptor::DaddrReturn("255.255.255.255/32".into())
+        );
+    }
+
+    #[test]
+    fn lower_bound_tracks_route_chains_and_legacy_nat() {
+        let snap = parse_ruleset_json(SAMPLE_JSON).unwrap();
+        let legacy = LegacyInfo::default();
+        assert_eq!(priority_lower_bound_exclusive(&snap, &legacy, None), -150);
+        let legacy = LegacyInfo {
+            nat_output_has_rules: true,
+            mihomo_in_output: false,
+        };
+        assert_eq!(priority_lower_bound_exclusive(&snap, &legacy, None), -100);
+    }
+
+    #[test]
+    fn mihomo_below_dynamic_floor_reports_no_safe_priority() {
+        let requested = PriorityConfig::Named(PRIORITY_AUTO.to_string());
+        let err = resolve_priority(&requested, &[-150, -140], Some(-160), -150).unwrap_err();
+        assert!(matches!(
+            err,
+            FirewallError::NoSafePriority {
+                mihomo: Some(-160),
+                lower_bound: -150,
+                ..
+            }
+        ));
     }
 
     #[test]

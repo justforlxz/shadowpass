@@ -74,10 +74,21 @@ fn read_original_destination(
         Ok(addr) => Ok(addr),
         Err(error) => {
             state.counters.inc_original_dst_errors(1);
+            let message = crate::observability::sanitize_token(&error.to_string());
             if error.raw_os_error() == Some(libc::ENOENT) {
                 state.counters.inc_original_dst_expired(1);
+                tracing::warn!(
+                    error = %message,
+                    ipv6,
+                    "original destination lookup expired"
+                );
                 Err(OriginalDstFailure::Expired)
             } else {
+                tracing::warn!(
+                    error = %message,
+                    ipv6,
+                    "original destination lookup failed"
+                );
                 Err(OriginalDstFailure::Error)
             }
         }

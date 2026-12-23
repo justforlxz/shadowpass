@@ -57,7 +57,7 @@ ip link set v0 up
 unshare -n sleep 600 &
 PEER=$!
 sleep 0.2
-ns() { nsenter -t "$PEER" -n -- "$@"; }
+ns() { nsenter -t "$PEER" -n --no-fork -- "$@"; }
 ns ip link set lo up
 ip link set v1 netns "$PEER"
 ns ip link set v1 up
@@ -68,14 +68,14 @@ ns ip addr add 198.51.100.30/32 dev v1
 
 start_origin() {
     local name="$1" listen="$2" mode="$3"
-    ns "$SP_MOCK" origin --listen "$listen" --mode "$mode" \
+    nsenter -t "$PEER" -n --no-fork -- "$SP_MOCK" origin --listen "$listen" --mode "$mode" \
         --stats-file "$WORK/$name.stats.json" --ready-file "$WORK/$name.ready" \
         >"$WORK/$name.log" 2>&1 &
     PIDS+=($!)
 }
 start_http() {
     local name="$1" listen="$2"
-    ns python3 "$ROOT/scripts/mock_http_origin.py" --listen "$listen" --body PERF_OK \
+    nsenter -t "$PEER" -n --no-fork -- python3 "$ROOT/scripts/mock_http_origin.py" --listen "$listen" --body PERF_OK \
         --stats-file "$WORK/$name.stats.json" --ready-file "$WORK/$name.ready" \
         >"$WORK/$name.log" 2>&1 &
     PIDS+=($!)

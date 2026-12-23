@@ -1,5 +1,5 @@
 use std::io;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -206,14 +206,47 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub async fn serve_control(state: Arc<SharedState>, path: PathBuf) -> io::Result<()> {
+pub fn ensure_control_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.exists() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o750)
+                    .create(parent)?;
+            }
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o750))?;
         }
     }
-    remove_stale_socket(&path)?;
-    let listener = UnixListener::bind(&path)?;
+    Ok(())
+}
+
+pub fn bind_control_listener(path: &Path) -> io::Result<UnixListener> {
+    ensure_control_dir(path)?;
+    remove_stale_socket(path)?;
+    let listener = UnixListener::bind(path)?;
+    if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(listener)
+}
+pub fn cleanup_control_socket(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != io::ErrorKind::NotFound {
+            tracing::warn!(
+                error = %crate::observability::sanitize_token(&error.to_string()),
+                "control socket cleanup failed"
+            );
+        }
+    }
+}
+
+pub async fn serve_control_listener(
+    state: Arc<SharedState>,
+    listener: UnixListener,
+    path: PathBuf,
+) -> io::Result<()> {
     tracing::info!(control_socket = %path.display(), "control socket listening");
     loop {
         tokio::select! {
@@ -228,15 +261,25 @@ pub async fn serve_control(state: Arc<SharedState>, path: PathBuf) -> io::Result
                             handle_client(state, stream).await;
                         });
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %crate::observability::sanitize_token(&error.to_string()),
+                            "control socket accept failed"
+                        );
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     }
                 }
             }
         }
     }
-    let _ = std::fs::remove_file(&path);
+    cleanup_control_socket(&path);
+    tracing::info!("control socket task exiting");
     Ok(())
+}
+
+pub async fn serve_control(state: Arc<SharedState>, path: PathBuf) -> io::Result<()> {
+    let listener = bind_control_listener(&path)?;
+    serve_control_listener(state, listener, path).await
 }
 
 pub async fn send_control_request(

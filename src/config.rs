@@ -291,6 +291,9 @@ impl Config {
             if *p == v4.port() {
                 return inv("firewall.capture_ports must not contain the listener port");
             }
+            if *p == self.upstream.address.port() {
+                return inv("firewall.capture_ports must not contain the upstream proxy port");
+            }
         }
         if fw.enabled && fw.capture_ports.is_empty() {
             return inv("firewall.enabled requires explicit firewall.capture_ports");
@@ -498,6 +501,8 @@ level = "info"
     #[test]
     fn rejects_port_conflict_between_listener_and_capture() {
         let t = valid_toml().replace("capture_ports = [8080]", "capture_ports = [17890]");
+        assert!(Config::from_toml(&t).is_err());
+        let t = valid_toml().replace("capture_ports = [8080]", "capture_ports = [17891]");
         assert!(Config::from_toml(&t).is_err());
         let t = valid_toml().replace("capture_ports = [8080]", "capture_ports = [53]");
         assert!(Config::from_toml(&t).is_err());

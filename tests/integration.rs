@@ -130,6 +130,9 @@ async fn direct_non_tls_echo_bypasses_proxy_and_relays_once() {
     assert_eq!(stats.non_tls, 1);
     assert_eq!(stats.bytes_client_to_upstream, 4);
     assert_eq!(stats.bytes_upstream_to_client, 4);
+    assert_eq!(stats.direct_connect_latency.count, 1);
+    assert_eq!(stats.relay_duration_latency.count, 1);
+    assert!(stats.direct_connect_latency.sum_us > 0);
     assert_eq!(proxy.stats().connect_requests, 0);
     let origin_stats = origin.stats();
     assert_eq!(origin_stats.accepted_connections, 1);
@@ -258,6 +261,11 @@ async fn client_hello_reset_on_direct_falls_back_and_replays_hello_once_without_
     assert_eq!(stats.early_data_buffered_connections, 1);
     assert_eq!(stats.early_data_expanded, 1);
     assert!(stats.replay_duplicates_prevented >= 1);
+    assert_eq!(stats.direct_connect_latency.count, 1);
+    assert_eq!(stats.fallback_connect_latency.count, 1);
+    assert_eq!(stats.tls_handshake_latency.count, 1);
+    assert_eq!(stats.ttfb_latency.count, 1);
+    assert_eq!(stats.relay_duration_latency.count, 1);
 }
 
 #[tokio::test]

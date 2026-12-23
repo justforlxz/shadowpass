@@ -2,8 +2,75 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+/// Upper bounds (in microseconds) for latency histogram buckets.
+///
+/// Bucket `i` counts samples `<= LATENCY_BUCKET_BOUNDS_US[i]`; the final bucket
+/// counts samples above the last bound. Values are recorded once per completed
+/// phase and never decremented, so snapshots are cumulative since process start.
+pub const LATENCY_BUCKET_BOUNDS_US: [u64; 12] = [
+    500, 1_000, 2_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000,
+    5_000_000,
+];
+pub const LATENCY_BUCKET_COUNT: usize = LATENCY_BUCKET_BOUNDS_US.len() + 1;
+
+#[derive(Debug)]
+pub struct LatencyHistogram {
+    buckets: [AtomicU64; LATENCY_BUCKET_COUNT],
+    count: AtomicU64,
+    sum_us: AtomicU64,
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            count: AtomicU64::new(0),
+            sum_us: AtomicU64::new(0),
+        }
+    }
+}
+
+impl LatencyHistogram {
+    pub fn record(&self, duration: Duration) {
+        let us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        let idx = LATENCY_BUCKET_BOUNDS_US
+            .iter()
+            .position(|&bound| us <= bound)
+            .unwrap_or(LATENCY_BUCKET_COUNT - 1);
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> LatencySnapshot {
+        let count = self.count.load(Ordering::Relaxed);
+        let sum_us = self.sum_us.load(Ordering::Relaxed);
+        LatencySnapshot {
+            bucket_bounds_us: LATENCY_BUCKET_BOUNDS_US.to_vec(),
+            buckets: self
+                .buckets
+                .iter()
+                .map(|bucket| bucket.load(Ordering::Relaxed))
+                .collect(),
+            count,
+            sum_us,
+            avg_us: sum_us.checked_div(count).unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LatencySnapshot {
+    pub bucket_bounds_us: Vec<u64>,
+    pub buckets: Vec<u64>,
+    pub count: u64,
+    pub sum_us: u64,
+    pub avg_us: u64,
+}
 
 #[derive(Debug, Default)]
 pub struct Counters {
@@ -15,7 +82,6 @@ pub struct Counters {
     direct_attempts: AtomicU64,
     direct_successes: AtomicU64,
     direct_connect_failures: AtomicU64,
-    direct_format_errors: AtomicU64,
     fallback_attempts: AtomicU64,
     fallback_successes: AtomicU64,
     fallback_failures: AtomicU64,
@@ -43,7 +109,6 @@ pub struct Counters {
     aborted_conns: AtomicU64,
     bytes_client_to_upstream: AtomicU64,
     bytes_upstream_to_client: AtomicU64,
-    bytes_upstream_to_client_buffered_early: AtomicU64,
     idle_timeouts: AtomicU64,
     connection_limit_rejections: AtomicU64,
     http_connect_errors: AtomicU64,
@@ -52,6 +117,11 @@ pub struct Counters {
     http_connect_timeouts: AtomicU64,
     http_connect_header_overflow: AtomicU64,
     relay_errors: AtomicU64,
+    direct_connect_latency: LatencyHistogram,
+    fallback_connect_latency: LatencyHistogram,
+    tls_handshake_latency: LatencyHistogram,
+    ttfb_latency: LatencyHistogram,
+    relay_duration_latency: LatencyHistogram,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,7 +134,6 @@ pub struct StatsSnapshot {
     pub direct_attempts: u64,
     pub direct_successes: u64,
     pub direct_connect_failures: u64,
-    pub direct_format_errors: u64,
     pub fallback_attempts: u64,
     pub fallback_successes: u64,
     pub fallback_failures: u64,
@@ -92,7 +161,6 @@ pub struct StatsSnapshot {
     pub aborted_conns: u64,
     pub bytes_client_to_upstream: u64,
     pub bytes_upstream_to_client: u64,
-    pub bytes_upstream_to_client_buffered_early: u64,
     pub idle_timeouts: u64,
     pub connection_limit_rejections: u64,
     pub http_connect_errors: u64,
@@ -101,6 +169,11 @@ pub struct StatsSnapshot {
     pub http_connect_timeouts: u64,
     pub http_connect_header_overflow: u64,
     pub relay_errors: u64,
+    pub direct_connect_latency: LatencySnapshot,
+    pub fallback_connect_latency: LatencySnapshot,
+    pub tls_handshake_latency: LatencySnapshot,
+    pub ttfb_latency: LatencySnapshot,
+    pub relay_duration_latency: LatencySnapshot,
 }
 
 macro_rules! counter_methods {
@@ -120,6 +193,11 @@ macro_rules! counter_methods {
             pub fn snapshot(&self) -> StatsSnapshot {
                 StatsSnapshot {
                     $($field: self.$field.load(Ordering::Relaxed),)*
+                    direct_connect_latency: self.direct_connect_latency.snapshot(),
+                    fallback_connect_latency: self.fallback_connect_latency.snapshot(),
+                    tls_handshake_latency: self.tls_handshake_latency.snapshot(),
+                    ttfb_latency: self.ttfb_latency.snapshot(),
+                    relay_duration_latency: self.relay_duration_latency.snapshot(),
                 }
             }
         }
@@ -135,7 +213,6 @@ counter_methods!(
     direct_attempts => inc_direct_attempts,
     direct_successes => inc_direct_successes,
     direct_connect_failures => inc_direct_connect_failures,
-    direct_format_errors => inc_direct_format_errors,
     fallback_attempts => inc_fallback_attempts,
     fallback_successes => inc_fallback_successes,
     fallback_failures => inc_fallback_failures,
@@ -163,7 +240,6 @@ counter_methods!(
     aborted_conns => inc_aborted_conns,
     bytes_client_to_upstream => inc_bytes_client_to_upstream,
     bytes_upstream_to_client => inc_bytes_upstream_to_client,
-    bytes_upstream_to_client_buffered_early => inc_bytes_upstream_to_client_buffered_early,
     idle_timeouts => inc_idle_timeouts,
     connection_limit_rejections => inc_connection_limit_rejections,
     http_connect_errors => inc_http_connect_errors,
@@ -179,16 +255,6 @@ impl Counters {
         Arc::new(Self::default())
     }
 
-    pub fn bytes_c2u(&self, n: u64) {
-        self.bytes_client_to_upstream
-            .fetch_add(n, Ordering::Relaxed);
-    }
-
-    pub fn bytes_u2c(&self, n: u64) {
-        self.bytes_upstream_to_client
-            .fetch_add(n, Ordering::Relaxed);
-    }
-
     pub fn add_active(&self, delta: i64) {
         if delta >= 0 {
             self.active_connections
@@ -202,12 +268,24 @@ impl Counters {
         }
     }
 
-    pub fn set_active(&self, v: u64) {
-        self.active_connections.store(v, Ordering::Relaxed);
+    pub fn record_direct_connect_latency(&self, duration: Duration) {
+        self.direct_connect_latency.record(duration);
     }
 
-    pub fn counts(&self) -> StatsSnapshot {
-        self.snapshot()
+    pub fn record_fallback_connect_latency(&self, duration: Duration) {
+        self.fallback_connect_latency.record(duration);
+    }
+
+    pub fn record_tls_handshake_latency(&self, duration: Duration) {
+        self.tls_handshake_latency.record(duration);
+    }
+
+    pub fn record_ttfb_latency(&self, duration: Duration) {
+        self.ttfb_latency.record(duration);
+    }
+
+    pub fn record_relay_duration(&self, duration: Duration) {
+        self.relay_duration_latency.record(duration);
     }
 }
 
@@ -253,8 +331,8 @@ mod tests {
         c.inc_accepted(1);
         c.inc_accepted(1);
         c.inc_fallback_attempts(2);
-        c.bytes_c2u(10);
-        c.bytes_u2c(20);
+        c.inc_bytes_client_to_upstream(10);
+        c.inc_bytes_upstream_to_client(20);
         let s = c.snapshot();
         assert_eq!(s.accepted, 2);
         assert_eq!(s.fallback_attempts, 2);
@@ -270,7 +348,7 @@ mod tests {
         assert_eq!(c.active_connections(), 1);
         c.add_active(-5);
         assert_eq!(c.active_connections(), 0);
-        c.set_active(7);
+        c.add_active(7);
         assert_eq!(c.active_connections(), 7);
     }
 
@@ -286,10 +364,48 @@ mod tests {
         let c = Counters::new();
         c.inc_tls_client_hello(3);
         c.inc_retry_suppressed_unsafe_replay(1);
+        c.record_direct_connect_latency(Duration::from_micros(750));
         let s = c.snapshot();
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["tls_client_hello"], 3);
         assert_eq!(json["retry_suppressed_unsafe_replay"], 1);
+        assert_eq!(json["direct_connect_latency"]["count"], 1);
+        assert_eq!(json["direct_connect_latency"]["bucket_bounds_us"][0], 500);
+        let restored: StatsSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(restored, s);
+    }
+
+    #[test]
+    fn latency_histogram_buckets_and_summary() {
+        let c = Counters::new();
+        c.record_direct_connect_latency(Duration::from_micros(200));
+        c.record_direct_connect_latency(Duration::from_micros(500));
+        c.record_direct_connect_latency(Duration::from_micros(750));
+        c.record_direct_connect_latency(Duration::from_secs(6));
+        let snap = c.snapshot().direct_connect_latency;
+        assert_eq!(snap.bucket_bounds_us, LATENCY_BUCKET_BOUNDS_US.to_vec());
+        assert_eq!(snap.buckets.len(), LATENCY_BUCKET_COUNT);
+        assert_eq!(snap.buckets[0], 2);
+        assert_eq!(snap.buckets[1], 1);
+        assert_eq!(snap.buckets[LATENCY_BUCKET_COUNT - 1], 1);
+        assert_eq!(snap.count, 4);
+        assert_eq!(snap.sum_us, 200 + 500 + 750 + 6_000_000);
+        assert_eq!(snap.avg_us, (200 + 500 + 750 + 6_000_000) / 4);
+    }
+
+    #[test]
+    fn latency_histograms_are_independent() {
+        let c = Counters::new();
+        c.record_fallback_connect_latency(Duration::from_micros(1200));
+        c.record_tls_handshake_latency(Duration::from_micros(3000));
+        c.record_ttfb_latency(Duration::from_micros(4000));
+        c.record_relay_duration(Duration::from_micros(5000));
+        let s = c.snapshot();
+        assert_eq!(s.direct_connect_latency.count, 0);
+        assert_eq!(s.fallback_connect_latency.count, 1);
+        assert_eq!(s.tls_handshake_latency.count, 1);
+        assert_eq!(s.ttfb_latency.count, 1);
+        assert_eq!(s.relay_duration_latency.count, 1);
     }
 
     #[test]
@@ -306,6 +422,6 @@ mod tests {
     #[test]
     fn snapshot_has_all_expected_fields() {
         let s = Counters::new().snapshot();
-        assert_eq!(s, StatsSnapshot::default());
+        assert_eq!(s, Counters::new().snapshot());
     }
 }

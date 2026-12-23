@@ -4,9 +4,13 @@ use clap::{Parser, Subcommand};
 use tokio::signal::unix::{signal, SignalKind};
 
 use crate::config::Config;
-use crate::control::{send_control_request, serve_control, ControlRequest};
+use crate::control::{
+    bind_control_listener, cleanup_control_socket, ensure_control_dir, send_control_request,
+    serve_control_listener, ControlRequest,
+};
 use crate::firewall::{check_firewall, install_firewall, remove_firewall, FirewallSpec};
-use crate::platform::linux::probe_self_mark;
+use crate::observability::sanitize_token;
+use crate::platform::linux::{acquire_instance_lock, probe_self_mark};
 use crate::runtime::SharedState;
 use crate::transparent::{bind_listeners, run_listeners};
 
@@ -127,8 +131,9 @@ pub async fn execute(cli: Cli) -> Result<String, CliError> {
             action: FirewallAction::Remove,
         } => {
             let cfg = load_config(&cli.config)?;
-            let report = remove_firewall(&cfg.firewall.table)
-                .map_err(|e| CliError::Firewall(e.to_string()))?;
+            let spec = FirewallSpec::from_config(&cfg);
+            let report =
+                remove_firewall(&spec, None).map_err(|e| CliError::Firewall(e.to_string()))?;
             pretty(&report)
         }
         Command::Run => {
@@ -160,56 +165,118 @@ pub async fn run_daemon(config_path: &std::path::Path) -> Result<(), CliError> {
     let cfg = load_config(config_path)?;
     init_logging(&cfg.logging.level);
     let state = SharedState::new(cfg.clone());
-    let mut firewall_installed = false;
-    if cfg.firewall.enabled {
-        probe_self_mark().map_err(|e| {
-            CliError::Runtime(format!(
-                "firewall.enabled requires SO_MARK capability (CAP_NET_ADMIN or rootless netns): {e}"
-            ))
-        })?;
-        let spec = FirewallSpec::from_config(&cfg);
-        let installed = install_firewall(&spec, &cfg.firewall.priority)
-            .map_err(|e| CliError::Firewall(e.to_string()))?;
-        firewall_installed = true;
-        if let Ok(mut guard) = state.firewall_installed_priority.lock() {
-            *guard = Some(installed.priority);
-        }
-        tracing::info!(
-            table = %installed.table,
-            priority = installed.priority,
-            replaced_existing = installed.replaced_existing,
-            "firewall installed"
+
+    let control_path = cfg.control.socket_path.clone();
+    if let Err(error) = ensure_control_dir(&control_path) {
+        let message = sanitize_token(&error.to_string());
+        tracing::error!(
+            error = %message,
+            path = %control_path.display(),
+            "control socket directory setup failed"
         );
+        return Err(CliError::Runtime(format!(
+            "control socket directory setup failed: {message}"
+        )));
     }
-    let bound = match bind_listeners(&cfg) {
-        Ok(bound) => bound,
+    let mut lock_path = control_path.clone().into_os_string();
+    lock_path.push(".lock");
+    let _instance_lock = match acquire_instance_lock(std::path::Path::new(&lock_path)) {
+        Ok(file) => file,
         Err(error) => {
-            if firewall_installed {
-                let _ = remove_firewall(&cfg.firewall.table);
-            }
+            let message = sanitize_token(&error.to_string());
+            tracing::error!(
+                error = %message,
+                path = %std::path::Path::new(&lock_path).display(),
+                "instance lock failed"
+            );
             return Err(CliError::Runtime(format!(
-                "failed to bind listeners: {error}"
+                "another shadowpass instance is already running or its lock cannot be acquired: {message}"
             )));
         }
     };
+    let control_listener = match bind_control_listener(&control_path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            let message = sanitize_token(&error.to_string());
+            tracing::error!(
+                error = %message,
+                path = %control_path.display(),
+                "control socket bind failed"
+            );
+            return Err(CliError::Runtime(format!(
+                "control socket bind failed: {message}"
+            )));
+        }
+    };
+    let bound = match bind_listeners(&cfg) {
+        Ok(bound) => bound,
+        Err(error) => {
+            cleanup_control_socket(&control_path);
+            let message = sanitize_token(&error.to_string());
+            tracing::error!(error = %message, "failed to bind transparent listeners");
+            return Err(CliError::Runtime(format!(
+                "failed to bind listeners: {message}"
+            )));
+        }
+    };
+    let mut sigterm = match signal(SignalKind::terminate()) {
+        Ok(signal) => signal,
+        Err(error) => {
+            cleanup_control_socket(&control_path);
+            return Err(CliError::Runtime(error.to_string()));
+        }
+    };
+    let mut sigint = match signal(SignalKind::interrupt()) {
+        Ok(signal) => signal,
+        Err(error) => {
+            cleanup_control_socket(&control_path);
+            return Err(CliError::Runtime(error.to_string()));
+        }
+    };
+
+    let mut firewall_spec: Option<(FirewallSpec, i32)> = None;
+    if cfg.firewall.enabled {
+        if let Err(error) = probe_self_mark() {
+            cleanup_control_socket(&control_path);
+            return Err(CliError::Runtime(format!(
+                "firewall.enabled requires SO_MARK capability (CAP_NET_ADMIN or rootless netns): {error}"
+            )));
+        }
+        let spec = FirewallSpec::from_config(&cfg);
+        match install_firewall(&spec, &cfg.firewall.priority) {
+            Ok(installed) => {
+                tracing::info!(
+                    table = %installed.table,
+                    priority = installed.priority,
+                    replaced_existing = installed.replaced_existing,
+                    "firewall installed"
+                );
+                if let Ok(mut guard) = state.firewall_installed_priority.lock() {
+                    *guard = Some(installed.priority);
+                }
+                firewall_spec = Some((spec, installed.priority));
+            }
+            Err(error) => {
+                cleanup_control_socket(&control_path);
+                return Err(CliError::Firewall(error.to_string()));
+            }
+        }
+    }
     tracing::info!(
         listener = %bound.v4_addr,
         listener_v6 = %bound.v6_addr,
         upstream = %cfg.upstream.address,
         "shadowpass daemon starting"
     );
-    let control_task = tokio::spawn(serve_control(
+    let control_task = tokio::spawn(serve_control_listener(
         state.clone(),
-        cfg.control.socket_path.clone(),
+        control_listener,
+        control_path.clone(),
     ));
     let listener_state = state.clone();
     let mut listener_task = tokio::spawn(async move {
         run_listeners(listener_state, bound).await;
     });
-    let mut sigterm =
-        signal(SignalKind::terminate()).map_err(|e| CliError::Runtime(e.to_string()))?;
-    let mut sigint =
-        signal(SignalKind::interrupt()).map_err(|e| CliError::Runtime(e.to_string()))?;
     tokio::select! {
         _ = &mut listener_task => {
             state.request_shutdown();
@@ -225,14 +292,31 @@ pub async fn run_daemon(config_path: &std::path::Path) -> Result<(), CliError> {
             let _ = listener_task.await;
         }
     }
-    let _ = control_task.await;
-    if firewall_installed {
-        match remove_firewall(&cfg.firewall.table) {
+    match control_task.await {
+        Ok(Ok(())) => tracing::info!("control socket task exited"),
+        Ok(Err(error)) => tracing::error!(
+            error = %sanitize_token(&error.to_string()),
+            "control socket task failed"
+        ),
+        Err(error) => tracing::error!(
+            error = %sanitize_token(&error.to_string()),
+            "control socket task join failed"
+        ),
+    }
+    if let Some((spec, priority)) = firewall_spec {
+        match remove_firewall(&spec, Some(priority)) {
             Ok(report) => {
-                tracing::info!(table = %report.table, removed = report.removed, "firewall cleanup finished");
+                tracing::info!(
+                    table = %report.table,
+                    removed = report.removed,
+                    "firewall cleanup finished"
+                );
             }
             Err(error) => {
-                tracing::warn!(error = %crate::observability::sanitize_token(&error.to_string()), "firewall cleanup failed");
+                tracing::warn!(
+                    error = %sanitize_token(&error.to_string()),
+                    "firewall cleanup failed"
+                );
             }
         }
     }

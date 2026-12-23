@@ -221,11 +221,14 @@ def bulk_worker(target, payload, stop, state, barrier):
     barrier.wait()
     while not stop.is_set():
         s = None
+        stage = "connect"
         try:
             s = socket.create_connection(target_tuple(target), timeout=5.0)
             state.add_socket(s)
             s.settimeout(15.0)
+            stage = "send"
             s.sendall(payload)
+            stage = "recv"
             received = bytearray()
             need = len(payload)
             while len(received) < need:
@@ -236,6 +239,7 @@ def bulk_worker(target, payload, stop, state, barrier):
             if bytes(received) != payload:
                 raise RuntimeError("echo payload mismatch")
             # Avoid TIME_WAIT exhaustion in the benchmark namespace.
+            stage = "close"
             s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             state.remove_socket(s)
             s.close()
@@ -243,7 +247,7 @@ def bulk_worker(target, payload, stop, state, barrier):
             state.add(len(payload), 1)
         except Exception as exc:
             if not stop.is_set():
-                state.add(0, 0, exc)
+                state.add(0, 0, f"{stage}: {exc!r}")
         finally:
             if s is not None:
                 state.remove_socket(s)
@@ -275,7 +279,7 @@ def run_bulk(target, payload_size, concurrency, seconds, pid):
     barrier.wait()
     time.sleep(seconds)
     stop.set()
-    deadline = time.time() + 8.0
+    deadline = time.time() + 20.0
     for t in threads:
         t.join(timeout=max(0.0, deadline - time.time()))
     forced_aborts = sum(1 for t in threads if t.is_alive())
@@ -622,6 +626,21 @@ def main():
                 else None,
                 "errors": sum(r["errors"] for r in conn_runs),
             }
+            time.sleep(0.5)
+            post = {
+                "settle_seconds": 0.5,
+                "rss_kb": proc_mem_kb(pid) if pid else None,
+                "daemon_stats": None,
+            }
+            if group != "baseline":
+                try:
+                    out = subprocess.check_output(
+                        [args.bin, "--config", cfg, "stats"], text=True, timeout=5
+                    )
+                    post["daemon_stats"] = json.loads(out).get("stats")
+                except Exception as exc:
+                    post["daemon_stats_error"] = repr(exc)
+            results["groups"][group]["post_stress"] = post
         finally:
             print(f"[perf] group {group} stopping daemon", file=sys.stderr, flush=True)
             stop_daemon(daemon)

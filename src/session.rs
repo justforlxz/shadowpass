@@ -1,6 +1,8 @@
+use crate::platform::linux::is_default_excluded;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use ipnet::IpNet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9,7 +11,7 @@ use tokio::net::TcpStream;
 use crate::cache::FailureKind;
 use crate::config::Config;
 use crate::observability::{redact_sni, redact_target, sanitize_token};
-use crate::relay::{relay_bidirectional, RelayDirection, RelayError};
+use crate::relay::{relay_bidirectional_with_metrics, RelayDirection, RelayError};
 use crate::runtime::{ActiveConnectionGuard, SharedState};
 use crate::tls::{parse_client_hello, ClientHelloInfo, ParseOutcome};
 use crate::upstream::{connect_direct, connect_via_http_proxy, ConnectError, UpstreamError};
@@ -127,6 +129,7 @@ pub struct SessionMachine {
     pub client_hello_bytes: usize,
     pub trailing_early_bytes: usize,
     pub client_hello_sent_to_direct: bool,
+
     pub non_client_hello_data_sent_to_direct: bool,
     pub server_bytes_committed: bool,
     pub fallback_used: bool,
@@ -211,11 +214,6 @@ impl SessionMachine {
         self.transition(SessionState::DirectCommitted)
     }
 
-    pub fn on_early_data_sent_to_direct(&mut self) -> Result<(), IllegalTransition> {
-        self.non_client_hello_data_sent_to_direct = true;
-        self.transition(SessionState::DirectCommitted)
-    }
-
     pub fn on_direct_probe_failure(&mut self, failure: ProbeFailure) -> ProbeDecision {
         let safe = self.state == SessionState::DirectProbeWaiting
             && self.client_hello_buffered
@@ -265,6 +263,7 @@ pub enum BypassReason {
     CapturePortMismatch,
     ExcludeCidr,
     CaptureCidrMismatch,
+    DefaultExcluded,
 }
 
 impl BypassReason {
@@ -279,6 +278,7 @@ impl BypassReason {
             Self::CapturePortMismatch => "capture_port_mismatch",
             Self::ExcludeCidr => "exclude_cidr",
             Self::CaptureCidrMismatch => "capture_cidr_mismatch",
+            Self::DefaultExcluded => "default_excluded",
         }
     }
 }
@@ -292,6 +292,9 @@ pub fn bypass_reason(config: &Config, target: SocketAddr) -> Option<BypassReason
     let listener_v6 = config.effective_v6_listener();
     if target == listener {
         return Some(BypassReason::SelfListener);
+    }
+    if config.firewall.enabled && is_default_excluded(target.ip()) {
+        return Some(BypassReason::DefaultExcluded);
     }
     if target == listener_v6 {
         return Some(BypassReason::SelfListenerV6);
@@ -389,6 +392,7 @@ pub async fn handle_session(
     _guard: ActiveConnectionGuard,
 ) {
     let mut machine = SessionMachine::new(target);
+    let session_started = std::time::Instant::now();
     if machine
         .transition(SessionState::ResolveOriginalDestination)
         .is_err()
@@ -423,7 +427,7 @@ pub async fn handle_session(
             machine,
             client,
             target,
-            FallbackReplay::new(Vec::new(), Vec::new(), true),
+            FallbackReplay::new(Vec::new(), Vec::new(), true, session_started),
             _guard,
         )
         .await;
@@ -437,6 +441,7 @@ pub async fn handle_session(
     state.counters.inc_direct_attempts(1);
     let connect_timeout = Duration::from_millis(state.config.probe.connect_timeout_ms);
     let require_mark = state.config.firewall.enabled;
+    let direct_connect_started = std::time::Instant::now();
     let connect_result = tokio::select! {
         _ = state.wait_shutdown() => {
             state.counters.inc_aborted_conns(1);
@@ -445,6 +450,9 @@ pub async fn handle_session(
         }
         result = connect_direct(target, connect_timeout, require_mark) => result,
     };
+    state
+        .counters
+        .record_direct_connect_latency(direct_connect_started.elapsed());
     let mut direct = match connect_result {
         Ok(stream) => {
             state.counters.inc_direct_successes(1);
@@ -471,7 +479,7 @@ pub async fn handle_session(
                 machine,
                 client,
                 target,
-                FallbackReplay::new(Vec::new(), Vec::new(), false),
+                FallbackReplay::new(Vec::new(), Vec::new(), false, session_started),
                 _guard,
             )
             .await;
@@ -491,7 +499,7 @@ pub async fn handle_session(
                 machine,
                 client,
                 target,
-                FallbackReplay::new(Vec::new(), Vec::new(), false),
+                FallbackReplay::new(Vec::new(), Vec::new(), false, session_started),
                 _guard,
             )
             .await;
@@ -604,6 +612,9 @@ pub async fn handle_session(
         }
         ProbeLoopOutcome::ServerFirst(data) => {
             state.counters.inc_first_byte_committed_direct(1);
+            state
+                .counters
+                .record_ttfb_latency(session_started.elapsed());
             cache_success(&state, target);
             if machine.on_direct_server_byte().is_err() {
                 machine.close();
@@ -628,7 +639,15 @@ pub async fn handle_session(
                 }
                 state.counters.inc_replay_duplicates_prevented(1);
             }
-            finish_relay(state.clone(), &mut machine, client, direct, &_guard).await;
+            finish_relay(
+                state.clone(),
+                &mut machine,
+                client,
+                direct,
+                &_guard,
+                session_started,
+            )
+            .await;
         }
         ProbeLoopOutcome::NonTls(data) => {
             state.counters.inc_non_tls(1);
@@ -646,7 +665,15 @@ pub async fn handle_session(
                 machine.close();
                 return;
             }
-            finish_relay(state.clone(), &mut machine, client, direct, &_guard).await;
+            finish_relay(
+                state.clone(),
+                &mut machine,
+                client,
+                direct,
+                &_guard,
+                session_started,
+            )
+            .await;
         }
         ProbeLoopOutcome::Malformed(data) => {
             state.counters.inc_tls_malformed(1);
@@ -663,7 +690,15 @@ pub async fn handle_session(
                 machine.close();
                 return;
             }
-            finish_relay(state.clone(), &mut machine, client, direct, &_guard).await;
+            finish_relay(
+                state.clone(),
+                &mut machine,
+                client,
+                direct,
+                &_guard,
+                session_started,
+            )
+            .await;
         }
         ProbeLoopOutcome::BufferOverflow(data) => {
             state.counters.inc_retry_suppressed_buffer_overflow(1);
@@ -680,7 +715,15 @@ pub async fn handle_session(
                 machine.close();
                 return;
             }
-            finish_relay(state.clone(), &mut machine, client, direct, &_guard).await;
+            finish_relay(
+                state.clone(),
+                &mut machine,
+                client,
+                direct,
+                &_guard,
+                session_started,
+            )
+            .await;
         }
         ProbeLoopOutcome::ClientHelloTimeout(data) => {
             state.counters.inc_tls_client_hello_timeouts(1);
@@ -697,24 +740,29 @@ pub async fn handle_session(
                 machine.close();
                 return;
             }
-            finish_relay(state.clone(), &mut machine, client, direct, &_guard).await;
+            finish_relay(
+                state.clone(),
+                &mut machine,
+                client,
+                direct,
+                &_guard,
+                session_started,
+            )
+            .await;
         }
         ProbeLoopOutcome::DirectClosed => {
             state.counters.inc_probe_rst_or_eof_before_first_byte(1);
-            if let Some(decision) = handle_probe_failure_decision(&mut machine, ProbeFailure::Reset)
-            {
-                match decision {
-                    ProbeDecision::Fallback(_) => {
-                        // complete ClientHello was never sent; this path only happens with partial data.
-                        state.counters.inc_retry_suppressed_unsafe_replay(1);
-                        let _ = decision;
-                    }
-                    ProbeDecision::SuppressUnsafe => {
-                        state.counters.inc_retry_suppressed_unsafe_replay(1);
-                    }
-                    ProbeDecision::SuppressNoClientHello => {
-                        state.counters.inc_retry_suppressed_no_client_hello(1);
-                    }
+            let decision = machine.on_direct_probe_failure(ProbeFailure::Reset);
+            match decision {
+                ProbeDecision::Fallback(_) => {
+                    // complete ClientHello was never sent; this path only happens with partial data.
+                    state.counters.inc_retry_suppressed_unsafe_replay(1);
+                }
+                ProbeDecision::SuppressUnsafe => {
+                    state.counters.inc_retry_suppressed_unsafe_replay(1);
+                }
+                ProbeDecision::SuppressNoClientHello => {
+                    state.counters.inc_retry_suppressed_no_client_hello(1);
                 }
             }
             machine.close();
@@ -771,7 +819,7 @@ pub async fn handle_session(
                             machine,
                             client,
                             target,
-                            FallbackReplay::new(replay_ch, trailing, false),
+                            FallbackReplay::new(replay_ch, trailing, false, session_started),
                             _guard,
                         )
                         .await;
@@ -821,6 +869,12 @@ pub async fn handle_session(
                 }
                 FirstOutcome::Data(server_data) => {
                     state.counters.inc_first_byte_committed_direct(1);
+                    state
+                        .counters
+                        .record_tls_handshake_latency(session_started.elapsed());
+                    state
+                        .counters
+                        .record_ttfb_latency(session_started.elapsed());
                     cache_success(&state, target);
                     if machine.on_direct_server_byte().is_err() {
                         machine.close();
@@ -846,7 +900,15 @@ pub async fn handle_session(
                         state.counters.inc_early_data_expanded(1);
                         state.counters.inc_replay_duplicates_prevented(1);
                     }
-                    finish_relay(state.clone(), &mut machine, client, direct, &_guard).await;
+                    finish_relay(
+                        state.clone(),
+                        &mut machine,
+                        client,
+                        direct,
+                        &_guard,
+                        session_started,
+                    )
+                    .await;
                 }
                 FirstOutcome::Closed => {
                     state.counters.inc_probe_rst_or_eof_before_first_byte(1);
@@ -861,7 +923,7 @@ pub async fn handle_session(
                                 machine,
                                 client,
                                 target,
-                                FallbackReplay::new(ch_payload, trailing, false),
+                                FallbackReplay::new(ch_payload, trailing, false, session_started),
                                 _guard,
                             )
                             .await;
@@ -878,7 +940,6 @@ pub async fn handle_session(
                 }
                 FirstOutcome::Timeout => {
                     state.counters.inc_probe_first_byte_timeouts(1);
-                    state.counters.inc_probe_rst_or_eof_before_first_byte(0);
                     let decision = machine.on_direct_probe_failure(ProbeFailure::Timeout);
                     drop(direct);
                     match decision {
@@ -890,7 +951,7 @@ pub async fn handle_session(
                                 machine,
                                 client,
                                 target,
-                                FallbackReplay::new(ch_payload, trailing, false),
+                                FallbackReplay::new(ch_payload, trailing, false, session_started),
                                 _guard,
                             )
                             .await;
@@ -910,26 +971,25 @@ pub async fn handle_session(
     }
 }
 
-fn handle_probe_failure_decision(
-    machine: &mut SessionMachine,
-    failure: ProbeFailure,
-) -> Option<ProbeDecision> {
-    let decision = machine.on_direct_probe_failure(failure);
-    Some(decision)
-}
-
 struct FallbackReplay {
     client_hello: Vec<u8>,
     trailing: Vec<u8>,
     from_cache: bool,
+    session_started: Instant,
 }
 
 impl FallbackReplay {
-    fn new(client_hello: Vec<u8>, trailing: Vec<u8>, from_cache: bool) -> Self {
+    fn new(
+        client_hello: Vec<u8>,
+        trailing: Vec<u8>,
+        from_cache: bool,
+        session_started: Instant,
+    ) -> Self {
         Self {
             client_hello,
             trailing,
             from_cache,
+            session_started,
         }
     }
 }
@@ -946,6 +1006,7 @@ async fn run_fallback_connect(
     let proxy = state.config.upstream.address;
     let upstream_cfg = state.config.upstream.clone();
     let require_mark = state.config.firewall.enabled;
+    let fallback_connect_started = std::time::Instant::now();
     let connect_result = tokio::select! {
         _ = state.wait_shutdown() => {
             state.counters.inc_aborted_conns(1);
@@ -954,6 +1015,9 @@ async fn run_fallback_connect(
         }
         result = connect_via_http_proxy(proxy, target, &upstream_cfg, &state.counters, require_mark) => result,
     };
+    state
+        .counters
+        .record_fallback_connect_latency(fallback_connect_started.elapsed());
     let mut fallback = match connect_result {
         Ok(stream) => stream,
         Err(error) => {
@@ -993,7 +1057,15 @@ async fn run_fallback_connect(
         state.counters.inc_early_data_expanded(1);
         state.counters.inc_replay_duplicates_prevented(1);
     }
-    finish_relay(state, &mut machine, client, fallback, &_guard).await;
+    finish_relay(
+        state,
+        &mut machine,
+        client,
+        fallback,
+        &_guard,
+        replay.session_started,
+    )
+    .await;
 }
 
 fn describe_upstream_error(error: &UpstreamError) -> String {
@@ -1015,6 +1087,7 @@ async fn finish_relay(
     client: TcpStream,
     upstream: TcpStream,
     _guard: &ActiveConnectionGuard,
+    session_started: Instant,
 ) {
     let idle_timeout = if state.config.limits.relay_idle_timeout_ms == 0 {
         None
@@ -1027,8 +1100,9 @@ async fn finish_relay(
         machine.close();
         return;
     }
+    let relay_started = std::time::Instant::now();
     let shutdown = state.shutdown_receiver();
-    let result = relay_bidirectional(
+    let (result, upstream_first_byte_after) = relay_bidirectional_with_metrics(
         client,
         upstream,
         &state.counters,
@@ -1036,6 +1110,20 @@ async fn finish_relay(
         Some(shutdown),
     )
     .await;
+    state
+        .counters
+        .record_relay_duration(relay_started.elapsed());
+    if machine.fallback_used || !machine.server_bytes_committed {
+        if let Some(after) = upstream_first_byte_after {
+            let elapsed = relay_started
+                .saturating_duration_since(session_started)
+                .saturating_add(after);
+            state.counters.record_ttfb_latency(elapsed);
+            if machine.client_hello_buffered {
+                state.counters.record_tls_handshake_latency(elapsed);
+            }
+        }
+    }
     match result {
         Ok(_) => {
             machine.close();
@@ -1052,20 +1140,14 @@ async fn finish_relay(
             state.counters.inc_relay_errors(1);
             state.counters.inc_aborted_conns(1);
             let direct_path = machine.state == SessionState::Relay && !machine.fallback_used;
-            let unsafe_replay_suppressed = direction == RelayDirection::Upstream
-                && direct_path
-                && (machine.server_bytes_committed || machine.non_client_hello_data_sent_to_direct)
-                && error_kind_is_reset_or_eof(direction, machine);
-            if unsafe_replay_suppressed {
+            let committed =
+                machine.server_bytes_committed || machine.non_client_hello_data_sent_to_direct;
+            if direction == RelayDirection::Upstream && direct_path && committed {
                 state.counters.inc_retry_suppressed_unsafe_replay(1);
             }
             machine.close();
         }
     }
-}
-
-fn error_kind_is_reset_or_eof(_direction: RelayDirection, machine: &SessionMachine) -> bool {
-    machine.server_bytes_committed || machine.non_client_hello_data_sent_to_direct
 }
 
 #[cfg(test)]

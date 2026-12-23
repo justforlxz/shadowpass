@@ -268,7 +268,7 @@ fn parse_sni_extension(data: &[u8]) -> Result<String, TlsError> {
         return Err(TlsError::BadExtension("SNI name type not host_name"));
     }
     let name_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-    if 5 + name_len > data.len() {
+    if 5 + name_len != data.len() {
         return Err(TlsError::BadExtension("SNI name overflow"));
     }
     if name_len == 0 {
@@ -315,23 +315,6 @@ impl<'a> Cursor<'a> {
         self.pos += n;
         Ok(())
     }
-}
-
-/// Splits a buffer into TLS records that are fully present.
-pub fn record_headers(buf: &[u8]) -> Vec<(u8, u16, usize, usize)> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 5 <= buf.len() {
-        let ct = buf[pos];
-        let ver = u16::from_be_bytes([buf[pos + 1], buf[pos + 2]]);
-        let len = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
-        if pos + 5 + len > buf.len() {
-            break;
-        }
-        out.push((ct, ver, pos + 5, len));
-        pos += 5 + len;
-    }
-    out
 }
 
 pub mod test_build {
@@ -407,6 +390,21 @@ mod tests {
 
     const MAX: usize = 65536;
 
+    fn record_headers(buf: &[u8]) -> Vec<(u8, u16, usize, usize)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos + 5 <= buf.len() {
+            let ct = buf[pos];
+            let ver = u16::from_be_bytes([buf[pos + 1], buf[pos + 2]]);
+            let len = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
+            if pos + 5 + len > buf.len() {
+                break;
+            }
+            out.push((ct, ver, pos + 5, len));
+            pos += 5 + len;
+        }
+        out
+    }
     #[test]
     fn parses_single_record_with_sni() {
         let stream = client_hello_stream(Some("example.test"), false);
@@ -638,6 +636,17 @@ mod tests {
             ParseOutcome::Malformed(_)
         ));
         let _ = EXT_ECH_DRAFT;
+    }
+
+    #[test]
+    fn sni_extension_rejects_trailing_bytes_after_hostname() {
+        let valid = [0, 8, 0, 0, 5, b'a', b'.', b'c', b'o', b'm'];
+        assert_eq!(parse_sni_extension(&valid).unwrap(), "a.com");
+        let trailing = [0, 9, 0, 0, 5, b'a', b'.', b'c', b'o', b'm', b'x'];
+        assert!(matches!(
+            parse_sni_extension(&trailing),
+            Err(TlsError::BadExtension(_))
+        ));
     }
 
     #[test]

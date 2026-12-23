@@ -75,7 +75,7 @@ cleanup() {
     fi
     nft delete table inet shadowpass 2>/dev/null
     nft delete table inet shadowpass2 2>/dev/null
-    rm -rf "$WORK" 2>/dev/null || rm -rf "$WORK" 2>/dev/null || true
+    if [[ "${SP_E2E_KEEP_WORK:-0}" != "1" ]]; then rm -rf "$WORK" 2>/dev/null || rm -rf "$WORK" 2>/dev/null || true; fi
     exit "$rc"
 }
 trap cleanup EXIT INT TERM
@@ -126,22 +126,31 @@ wait_file() {
 
 # Start a process in the peer netns.
 ns() {
-    nsenter -t "$PEER" -n -- "$@"
+    nsenter -t "$PEER" -n --no-fork -- "$@"
 }
 
 start_http_origin() {
     local name="$1" listen="$2" body="$3"
-    ns python3 "$BASE_DIR/scripts/mock_http_origin.py" --listen "$listen" \
+    nsenter -t "$PEER" -n --no-fork -- python3 "$BASE_DIR/scripts/mock_http_origin.py" --listen "$listen" \
         --body "$body" --stats-file "$WORK/$name.json" --ready-file "$WORK/$name.ready" \
         >"$WORK/$name.log" 2>&1 &
     PIDS+=($!)
     wait_file "$WORK/$name.ready" || die "http origin $name did not become ready"
 }
 
+start_root_http_origin() {
+    local name="$1" listen="$2" body="$3"
+    python3 "$BASE_DIR/scripts/mock_http_origin.py" --listen "$listen" \
+        --body "$body" --stats-file "$WORK/$name.json" --ready-file "$WORK/$name.ready" \
+        >"$WORK/$name.log" 2>&1 &
+    PIDS+=($!)
+    wait_file "$WORK/$name.ready" || die "root http origin $name did not become ready"
+}
+
 start_mock_origin() {
     local name="$1" listen="$2" mode="$3"
     shift 3
-    ns "$SP_MOCK" origin --mode "$mode" --listen "$listen" \
+    nsenter -t "$PEER" -n --no-fork -- "$SP_MOCK" origin --mode "$mode" --listen "$listen" \
         --stats-file "$WORK/$name.json" --ready-file "$WORK/$name.ready" "$@" \
         >"$WORK/$name.log" 2>&1 &
     PIDS+=($!)
@@ -210,6 +219,7 @@ sleep_short() {
 
 # --- namespace and network setup -------------------------------------------
 ip link set lo up || die "root lo up"
+ip addr add 10.0.0.1/32 dev lo || die "root lo 10.0.0.1"
 unshare -n sleep 600 &
 PEER=$!
 sleep 0.2
@@ -247,6 +257,10 @@ start_mock_origin tls_http "198.51.100.20:18444" tls-http
 start_mock_origin direct_firstbyte "198.51.100.10:18082" rst-after-first --first-byte 90 --rst-delay-ms 150
 start_mock_origin direct_nontls_rst "198.51.100.10:18083" rst-after-first --first-byte 90 --rst-delay-ms 100
 start_mock_origin echo_half "198.51.100.10:18088" echo
+
+# Root-netns origins used to prove loopback/private default exclusions.
+start_root_http_origin http_loopback "127.0.0.1:18080" LOOPBACK_OK
+start_root_http_origin http_private "10.0.0.1:18080" PRIVATE_OK
 
 # --- mock proxies in the root netns ---------------------------------------
 "$SP_MOCK" proxy --listen 127.0.0.1:17891 --mode ok \
@@ -291,7 +305,7 @@ chain = "output"
 priority = "auto"
 capture_protocols = ["tcp"]
 capture_ports = [18080, 18082, 18083, 18084, 18085, 18086, 18087, 18088, 18089, 18443, 18445, 18446, 18447, 18448, 18449]
-capture_cidrs = ["198.51.100.0/24", "2001:db8:1::/64"]
+capture_cidrs = ["198.51.100.0/24", "2001:db8:1::/64", "127.0.0.0/8", "10.0.0.0/8"]
 exclude_uids = []
 exclude_cidrs = ["198.51.100.99/32", "203.0.113.0/24"]
 exclude_ports = [18084]
@@ -812,6 +826,40 @@ case12() {
     numeq "bypass port origin requests" "$(origin_field "$WORK/http_bypass_port.json" requests)" 1
     numeq "bypass rules proxy_connect_total" "$(proxy_count "$WORK/proxy_main.json")" "$pc0"
 
+    local acc2 body
+    acc2=$(main_stat accepted)
+    body=$(curl -sS --max-time 3 "http://127.0.0.1:18080/loop")
+    sleep_short
+    eq "bypass loopback body" "$body" "LOOPBACK_OK"
+    numeq "bypass loopback accepted_delta" "$(( $(main_stat accepted) - acc2 ))" 0
+    numeq "bypass loopback origin requests" "$(origin_field "$WORK/http_loopback.json" requests)" 1
+
+    local acc3
+    acc3=$(main_stat accepted)
+    body=$(curl -sS --max-time 3 "http://10.0.0.1:18080/private")
+    sleep_short
+    eq "bypass private body" "$body" "PRIVATE_OK"
+    numeq "bypass private accepted_delta" "$(( $(main_stat accepted) - acc3 ))" 0
+    numeq "bypass private origin requests" "$(origin_field "$WORK/http_private.json" requests)" 1
+
+    local acc4 nr0 da4 pc_before
+    acc4=$(main_stat accepted)
+    nr0=$(main_stat non_redirected)
+    da4=$(main_stat direct_attempts)
+    pc_before=$(proxy_count "$WORK/proxy_main.json")
+    curl -sS --max-time 1 "http://127.0.0.1:17890/self-listener" >/dev/null 2>&1 || true
+    sleep_short
+    numeq "bypass self listener accepted_delta" "$(( $(main_stat accepted) - acc4 ))" 1
+    numeq "bypass self listener non_redirected_delta" "$(( $(main_stat non_redirected) - nr0 ))" 1
+    numeq "bypass self listener direct_attempts_delta" "$(( $(main_stat direct_attempts) - da4 ))" 0
+
+    local acc5
+    acc5=$(main_stat accepted)
+    curl -sS --max-time 1 "http://127.0.0.1:17891/fallback-listener" >/dev/null 2>&1 || true
+    sleep_short
+    numeq "bypass fallback listener accepted_delta" "$(( $(main_stat accepted) - acc5 ))" 0
+    numeq "bypass fallback listener connect_requests_delta" "$(( $(proxy_count "$WORK/proxy_main.json") - pc_before ))" 0
+
     local rules
     rules=$(nft list table inet shadowpass 2>&1)
     if ! grep -q 'managed-by=shadowpass' <<<"$rules"; then
@@ -903,6 +951,24 @@ for _ in range(3):
     if bytes(received) != payload:
         raise SystemExit(f"half-close echo mismatch: {bytes(received)!r}")
 PY
+    timeout 10 python3 - "198.51.100.10" 18083 <<'PY' || case_fail "upstream active EOF/RST cleanup client failed or hung"
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect((host, port))
+s.sendall(b"upstream-eof-case13")
+try:
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+except (ConnectionResetError, BrokenPipeError):
+    pass
+s.close()
+PY
+    sleep 0.2
+    numeq "active_connections_after_upstream_eof" "$(main_stat active_connections)" 0
     sleep 0.5
     numeq "active_connections_after" "$(main_stat active_connections)" 0
     numeq "active_connections_before" "$active0" 0
@@ -918,6 +984,55 @@ PY
     record_case "13 concurrency-close-halfclose-no-leak"
 }
 
+# --- case 14: duplicate start, rules reload, daemon restart ----------------
+case14() {
+    CASE_FAILED=0
+    local rc out body
+    out=$(timeout 3 "$SP_BIN" --config "$CFG" run 2>&1)
+    rc=$?
+    if (( rc == 0 )); then
+        case_fail "duplicate daemon unexpectedly succeeded"
+    fi
+    if ! nft list table inet shadowpass >/dev/null 2>&1; then
+        case_fail "duplicate daemon removed daemon1 table"
+    fi
+    if ! "$SP_BIN" --config "$CFG" status | jq -e '.ok == true' >/dev/null 2>&1; then
+        case_fail "daemon1 unhealthy after duplicate start attempt"
+    fi
+
+    out=$("$SP_BIN" --config "$CFG" firewall install 2>&1)
+    if [[ $? -ne 0 ]]; then
+        case_fail "rules reload via firewall install failed: $out"
+    fi
+    if ! nft list table inet shadowpass >/dev/null 2>&1; then
+        case_fail "table missing after rules reload"
+    fi
+    if ! "$SP_BIN" --config "$CFG" status | jq -e '.ok == true' >/dev/null 2>&1; then
+        case_fail "daemon1 unhealthy after rules reload"
+    fi
+    body=$(curl -sS --max-time 3 "http://198.51.100.10:18080/case14-reload")
+    eq "reload traffic body" "$body" "DIRECT_OK"
+
+    kill -TERM "$DAEMON" 2>/dev/null
+    wait "$DAEMON" 2>/dev/null || true
+    if nft list table inet shadowpass >/dev/null 2>&1; then
+        case_fail "table remained after daemon stop before restart"
+    fi
+    "$SP_BIN" --config "$CFG" run >"$WORK/daemon_restart.log" 2>&1 &
+    DAEMON=$!
+    PIDS+=($!)
+    if ! wait_daemon "$CFG" "$WORK/status_restart.json"; then
+        case_fail "restarted daemon did not become ready"
+    fi
+    sleep 0.25
+    if ! nft list table inet shadowpass >/dev/null 2>&1; then
+        case_fail "table missing after restart"
+    fi
+    body=$(curl -sS --max-time 3 "http://198.51.100.10:18080/case14-restart")
+    eq "restart traffic body" "$body" "DIRECT_OK"
+    record_case "14 duplicate-start-reload-restart"
+}
+
 case1
 case2
 case3
@@ -931,6 +1046,7 @@ case10
 case11
 case12
 case13
+case14
 
 # --- daemon SIGTERM cleanup check -----------------------------------------
 if kill -TERM "$DAEMON" 2>/dev/null; then
@@ -959,13 +1075,19 @@ else
     PASS=$((PASS + 1))
 fi
 
+SKIP_OPTIONAL=0
 if command -v mihomo >/dev/null 2>&1; then
-    echo "SKIP optional-mihomo-coexistence: mihomo binary present but coexistence test is not part of this script"
+    echo "SKIP optional-mihomo-coexistence: mihomo present but coexistence harness (tproxy/tun chain setup) is not scripted in this environment"
 else
     echo "SKIP optional-mihomo-coexistence: mihomo not installed (optional per handoff)"
 fi
+SKIP_OPTIONAL=$((SKIP_OPTIONAL + 1))
+echo "SKIP optional-uid-exclusion: rootless netns maps only one UID; second-UID mapping requires /etc/subuid range and is not available in this environment"
+SKIP_OPTIONAL=$((SKIP_OPTIONAL + 1))
+echo "SKIP optional-cgroup-exclusion: cgroup exclusion is not implemented in this MVP (skuid and SO_MARK only)"
+SKIP_OPTIONAL=$((SKIP_OPTIONAL + 1))
 
-echo "E2E SUMMARY: PASS=$PASS FAIL=$FAIL SKIP_OPTIONAL=1"
+echo "E2E SUMMARY: PASS=$PASS FAIL=$FAIL SKIP_OPTIONAL=$SKIP_OPTIONAL"
 if (( FAIL > 0 )); then
     echo "FAILED: ${FAILED_NAMES[*]}"
     echo "daemon log tail:"

@@ -197,7 +197,11 @@ pub async fn connect_via_http_proxy(
         }
         other => {
             counters.inc_http_connect_status_non200(1);
-            let _ = reason;
+            tracing::debug!(
+                status = other,
+                reason = %crate::observability::sanitize_token(&reason),
+                "http connect upstream returned non-200 status"
+            );
             Err(UpstreamError::StatusNon200(other))
         }
     }

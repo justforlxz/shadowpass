@@ -6,9 +6,11 @@
 //!   (16 bytes for `sockaddr_in`, 28 bytes for `sockaddr_in6`).
 //! - `setsockopt` values point to initialized, properly aligned integers of the stated size.
 
+use std::fs::File;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::RawFd;
+use std::path::Path;
 
 /// SO_MARK value applied to every socket this process opens (direct and fallback).
 /// The nftables rule set starts with `meta mark 0x5350 return` so our own traffic
@@ -210,6 +212,37 @@ pub fn probe_self_mark() -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
     set_mark(socket.as_raw_fd(), SELF_MARK)
+}
+
+/// Takes an exclusive, non-blocking advisory lock used to prevent two daemon
+/// instances from sharing one control socket (and thus from racing firewall
+/// ownership on duplicate startup). The returned File must stay alive.
+pub fn acquire_instance_lock(path: &Path) -> io::Result<File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    // SAFETY: file owns an open descriptor for the duration of the call; flock
+    // only inspects that descriptor and does not retain pointers.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(file);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(libc::EWOULDBLOCK)
+    {
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "another shadowpass instance holds the control socket lock",
+        ))
+    } else {
+        Err(error)
+    }
 }
 
 #[cfg(test)]
