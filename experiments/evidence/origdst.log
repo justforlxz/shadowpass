@@ -1,0 +1,95 @@
+
+===== v4-roundtrip-loopback-destination =====
+
+### v4-roundtrip-loopback-destination
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/origdst-v4-roundtrip-loopback-destination.sh
+RESULT mode=v4-roundtrip listen=127.0.0.1:17890 dst=192.0.2.1:8080 count=5 accepted=5 ok=5 wrong=0 errors=0 client_errors=0 sample=local=127.0.0.1:17890 orig=192.0.2.1:8080
+rc=0
+
+
+===== v4-roundtrip-routed-destination-via-veth =====
+
+### v4-roundtrip-routed-destination-via-veth
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/origdst-v4-roundtrip-routed-destination-via-veth.sh
+198.51.100.7 dev v0 src 198.51.100.1 uid <uid> 
+    cache 
+RESULT mode=v4-roundtrip listen=127.0.0.1:17890 dst=198.51.100.7:8080 count=5 accepted=5 ok=5 wrong=0 errors=0 client_errors=0 sample=local=127.0.0.1:17890 orig=198.51.100.7:8080
+rc=0
+
+
+===== v6-roundtrip-loopback-destination =====
+
+### v6-roundtrip-loopback-destination
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/origdst-v6-roundtrip-loopback-destination.sh
+RESULT mode=v6-roundtrip listen=[::1]:17890 dst=[2001:db8::1]:8080 count=5 accepted=5 ok=5 wrong=0 errors=0 client_errors=0 sample=local=[::1]:17890 orig=2001:db8::1:8080
+rc=0
+
+
+===== v6-roundtrip-routed-destination-via-veth =====
+
+### v6-roundtrip-routed-destination-via-veth
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/origdst-v6-roundtrip-routed-destination-via-veth.sh
+2001:db8:1::7 from :: dev v0 proto kernel src ::1 metric 256 pref medium
+RESULT mode=v6-roundtrip listen=[::1]:17890 dst=[2001:db8:1::7]:8080 count=5 accepted=5 ok=5 wrong=0 errors=0 client_errors=0 sample=local=[::1]:17890 orig=2001:db8:1::7:8080
+rc=0
+
+
+===== non-redirected-direct-connection-guard =====
+
+### non-redirected-direct-connection-guard
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/origdst-non-redirected-direct-connection-guard.sh
+RESULT mode=v4-roundtrip listen=127.0.0.1:17890 dst=127.0.0.1:17890 count=3 accepted=3 ok=3 wrong=0 errors=0 client_errors=0 sample=local=127.0.0.1:17890 orig=127.0.0.1:17890
+rc=0
+
+
+===== v4-rapid-RST-before-accept =====
+
+### v4-rapid-RST-before-accept
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/origdst-v4-rapid-RST-before-accept.sh
+RESULT mode=v4-roundtrip listen=127.0.0.1:17890 dst=192.0.2.1:8080 count=50 accepted=50 ok=50 wrong=0 errors=0 client_errors=0 sample=local=127.0.0.1:17890 orig=192.0.2.1:8080
+rc=0
+
+
+===== conntrack-entry-expiry-v4 =====
+
+### conntrack-entry-expiry-v4
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/origdst-conntrack-entry-expiry-v4.sh
+RESULT mode=v4-single local=127.0.0.1:17890 orig=ERROR sleep_before_orig=4 err=No such file or directory (os error 2)
+expected failure: conntrack entry expired after 4s, probe_rc=1
+rc=0
+
+
+===== conntrack-entry-expiry-v6 =====
+
+### conntrack-entry-expiry-v6
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/origdst-conntrack-entry-expiry-v6.sh
+RESULT mode=v6-single local=[::1]:17890 orig=ERROR sleep_before_orig=4 err=No such file or directory (os error 2)
+expected failure: conntrack entry expired after 4s, probe_rc=1
+rc=0
+
+
+===== getsockopt-buffer-size-boundaries =====
+
+### getsockopt-buffer-size-boundaries
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/origdst-getsockopt-buffer-size-boundaries.sh
+--- IPv4 SO_ORIGINAL_DST buffer sizes
+family=2 size=8 ERR errno=22 Invalid argument
+family=2 size=12 ERR errno=22 Invalid argument
+family=2 size=16 OK len=16 raw=02001f90c00002010000000000000000
+family=2 size=20 OK len=20 raw=02001f90c0000201000000000000000031000000
+--- IPv6 IP6T_SO_ORIGINAL_DST buffer sizes
+family=10 size=8 ERR errno=22 Invalid argument
+family=10 size=12 ERR errno=22 Invalid argument
+family=10 size=16 ERR errno=22 Invalid argument
+family=10 size=20 ERR errno=22 Invalid argument
+family=10 size=28 OK len=28 raw=0a001f900000000020010db800000000000000000000000100000000
+rc=0
+
+
+===== v4-500-concurrent-connections =====
+
+### v4-500-concurrent-connections
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/origdst-v4-500-concurrent-connections.sh
+RESULT requested=500 connected=500 errors=0 accepted=500 ok=500 wrong=0 opt_err=0 sample=192.0.2.1:8080
+first_errors= []
+rc=0

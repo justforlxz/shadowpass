@@ -1,0 +1,266 @@
+
+===== versions =====
+
+### kernel
+$ uname -a
+Linux <host> 6.6.0-amd64-desktop #25.00.2503.004 SMP PREEMPT_DYNAMIC Wed Dec 16 11:19:38 CST 2026 x86_64 GNU/Linux
+rc=0
+
+### os-release
+$ cat /etc/os-release
+PRETTY_NAME="UOS Desktop 25 Professional"
+NAME="Uos"
+VERSION_ID="25"
+VERSION="25"
+ID=uos
+HOME_URL="https://www.chinauos.com/"
+BUG_REPORT_URL="http://bbs.chinauos.com"
+VERSION_CODENAME=snipe
+rc=0
+
+### nftables
+$ nft --version
+nftables v1.1.3 (Commodore Bullmoose #4)
+rc=0
+
+### rustc
+$ /home/<user>/.cargo/bin/rustc --version
+rustc 1.103.0-nightly (bd0fb336e 2026-12-21)
+rc=0
+
+### cargo
+$ /home/<user>/.cargo/bin/cargo --version
+cargo 1.103.0-nightly (27b02cce6 2026-12-18)
+rc=0
+
+### sccache
+$ /home/<user>/.local/bin/sccache --version
+sccache 0.21.0
+rc=0
+
+### sudo-nopasswd-check
+$ sudo -n true
+sudo: 需要密码
+rc=1
+
+
+===== ip-rule =====
+
+### ip rule show
+$ ip rule show
+0:	from all lookup local
+220:	from all lookup 220
+2500:	from all to 10.0.x.x/16 lookup main
+2500:	from all to 10.10.x.x/16 lookup main
+2500:	from all to 10.20.x.x/16 lookup main
+2500:	from all to 10.30.x.x/16 lookup main
+5210:	from all fwmark 0x80000/0xff0000 lookup main
+5230:	from all fwmark 0x80000/0xff0000 lookup default
+5250:	from all fwmark 0x80000/0xff0000 unreachable
+5270:	from all lookup 52
+32766:	from all lookup main
+32767:	from all lookup default
+rc=0
+
+### ip -6 rule show
+$ ip -6 rule show
+0:	from all lookup local
+220:	from all lookup 220
+5210:	from all fwmark 0x80000/0xff0000 lookup main
+5230:	from all fwmark 0x80000/0xff0000 lookup default
+5250:	from all fwmark 0x80000/0xff0000 unreachable
+5270:	from all lookup 52
+32766:	from all lookup main
+rc=0
+
+
+===== routes =====
+
+### ip route show (main)
+$ ip route show
+default via 10.20.x.x dev wlp1s0 proto dhcp src 10.20.x.x metric 600 
+10.20.x.x/23 dev wlp1s0 proto kernel scope link src 10.20.x.x metric 600 
+rc=0
+
+### ip -6 route show (main)
+$ ip -6 route show
+240e:x dev wlp1s0 proto kernel metric 600 pref medium
+240e:x/112 dev wlp1s0 proto ra metric 600 pref medium
+fd7a:115c:a1e0::x dev tailscale0 proto kernel metric 256 pref medium
+fe80::/64 dev tailscale0 proto kernel metric 256 pref medium
+fe80::/64 dev wlp1s0 proto kernel metric 1024 pref medium
+default via fe80::x dev wlp1s0 proto ra metric 600 pref medium
+rc=0
+
+### ip route show table 220
+$ ip route show table 220
+Error: ipv4: FIB table does not exist.
+Dump terminated
+rc=2
+
+### ip route show table 52 (CGNAT peers redacted)
+$ bash -c ip route show table 52 | sed -E 's/100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+/100.x.x.x/g'
+1.1.1.1 dev tailscale0 
+1.12.12.12 dev tailscale0 
+8.8.4.4 dev tailscale0 
+8.8.8.8 dev tailscale0 
+9.9.9.11 dev tailscale0 
+10.42.x.x/24 dev tailscale0 
+37.252.249.233 dev tailscale0 
+45.11.104.186 dev tailscale0 
+91.105.192.0/23 dev tailscale0 
+91.108.4.0/22 dev tailscale0 
+91.108.8.0/22 dev tailscale0 
+91.108.12.0/22 dev tailscale0 
+91.108.16.0/22 dev tailscale0 
+91.108.20.0/22 dev tailscale0 
+91.108.56.0/22 dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+100.x.x.x dev tailscale0 
+101.101.101.101 dev tailscale0 
+120.53.53.53 dev tailscale0 
+149.154.160.0/20 dev tailscale0 
+185.76.151.0/24 dev tailscale0 
+192.168.x.x/24 dev tailscale0 
+198.18.0.0/16 dev tailscale0 
+198.19.0.0/16 dev tailscale0 
+208.67.222.2 dev tailscale0 
+208.67.222.222 dev tailscale0 
+rc=0
+
+### route-get 223.5.5.5
+$ ip route get 223.5.5.5
+223.5.5.5 via 10.20.x.x dev wlp1s0 src 10.20.x.x uid <uid> 
+    cache 
+rc=0
+
+### route-get 1.1.1.1
+$ ip route get 1.1.1.1
+1.1.1.1 dev tailscale0 table 52 src 100.x.x.x uid <uid> 
+    cache 
+rc=0
+
+### route-get 8.8.8.8
+$ ip route get 8.8.8.8
+8.8.8.8 dev tailscale0 table 52 src 100.x.x.x uid <uid> 
+    cache 
+rc=0
+
+### route-get 198.18.0.1
+$ ip route get 198.18.0.1
+198.18.0.1 dev tailscale0 table 52 src 100.x.x.x uid <uid> 
+    cache 
+rc=0
+
+### route-get 10.20.x.x
+$ ip route get 10.20.x.x
+10.20.x.x dev wlp1s0 src 10.20.x.x uid <uid> 
+    cache 
+rc=0
+
+### route-get 2400:3200::1
+$ ip -6 route get 2400:3200::1
+2400:3200::1 from :: via fe80::x dev wlp1s0 proto ra src 240e:x metric 600 pref medium
+rc=0
+
+
+===== nftables-on-host-as-nonroot =====
+
+### nft -a list ruleset
+$ nft -a list ruleset
+Operation not permitted (you must be root)
+netlink: Error: cache initialization failed: Operation not permitted
+rc=1
+
+
+===== mihomo-presence =====
+
+### which mihomo/clash
+$ bash -c command -v mihomo || command -v clash || echo "none found"
+none found
+rc=0
+
+### pgrep -af mihomo
+$ bash -c pgrep -af mihomo || echo "no mihomo process"
+3327608 bash -c pgrep -af mihomo || echo "no mihomo process"
+rc=0
+
+### mihomo-party profiles
+$ bash -c ls -la "$HOME/.config/mihomo-party/profiles" 2>&1 || echo "directory missing"
+总计 8
+drwxrwxr-x  2 <user> users 4096 10月27日 13:42 .
+drwx------ 21 <user> users 4096 10月27日 13:42 ..
+rc=0
+
+### systemctl user mihomo
+$ bash -c systemctl --user list-unit-files 2>/dev/null | grep -i -E "mihomo|clash" || echo "no user mihomo/clash unit"
+no user mihomo/clash unit
+rc=0
+
+### system ip-rule.service
+$ systemctl status ip-rule.service --no-pager
+○ ip-rule.service - Add custom IP rule and iptables for Tailscale/Clash
+     Loaded: loaded (/etc/systemd/system/ip-rule.service; enabled; preset: enabled)
+     Active: inactive (dead) since Mon 2026-12-21 14:38:33 CST; 1 day 21h ago
+   Main PID: 3446 (code=exited, status=0/SUCCESS)
+        CPU: 24ms
+
+Warning: some journal files were not opened due to insufficient permissions.
+rc=3
+
+
+===== kernel-modules =====
+
+### lsmod nft/conntrack
+$ bash -c lsmod | grep -E '^(nft|nf_|xt_|x_tables)' || true
+nft_tproxy             12288  0
+nf_tproxy_ipv6         16384  1 nft_tproxy
+nf_tproxy_ipv4         16384  1 nft_tproxy
+nft_redir              12288  0
+xt_connmark            12288  6
+xt_conntrack           12288  4
+xt_MASQUERADE          16384  2
+xt_mark                12288  2
+nft_chain_nat          12288  2
+nf_nat                 61440  3 nft_redir,nft_chain_nat,xt_MASQUERADE
+nf_conntrack          200704  5 xt_conntrack,nf_nat,nft_redir,xt_connmark,xt_MASQUERADE
+nf_defrag_ipv6         24576  2 nf_conntrack,nft_tproxy
+nf_defrag_ipv4         12288  2 nf_conntrack,nft_tproxy
+xt_tcpudp              16384  0
+xt_multiport           16384  24
+xt_iprange             16384  12
+nft_compat             20480  50
+nf_tables             331776  285 nft_compat,nft_redir,nft_tproxy,nft_chain_nat
+x_tables               49152  9 xt_conntrack,nft_compat,xt_multiport,xt_tcpudp,xt_connmark,xt_iprange,ip_tables,xt_MASQUERADE,xt_mark
+rc=0
