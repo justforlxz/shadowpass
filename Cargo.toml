@@ -1,0 +1,28 @@
+[package]
+name = "shadowpass"
+version = "0.1.0"
+edition = "2021"
+description = "Transparent TCP smart-fallback proxy for Linux (nftables REDIRECT + HTTP CONNECT fallback)"
+license = "MIT"
+publish = false
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+socket2 = { version = "0.5", features = ["all"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+thiserror = "2"
+ipnet = { version = "2", features = ["serde"] }
+serde_json = "1"
+rcgen = "0.13"
+tokio-rustls = "0.26"
+
+[dev-dependencies]
+tokio-test = "0.4"
+
+[profile.release]
+lto = "thin"

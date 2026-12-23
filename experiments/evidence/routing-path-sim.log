@@ -1,0 +1,34 @@
+
+===== replicated-policy-routing-and-counter-check =====
+
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/routing-path-sim.sh
+--- replicated rules:
+0:	from all lookup local
+5210:	from all fwmark 0x80000/0xff0000 lookup main
+5230:	from all fwmark 0x80000/0xff0000 lookup default
+5250:	from all fwmark 0x80000/0xff0000 unreachable
+5270:	from all lookup 52
+32766:	from all lookup main
+32767:	from all lookup default
+--- route lookup:
+1.1.1.1 dev ts0 table 52 src 100.x.x.x uid 0 
+    cache 
+223.5.5.5 via 192.0.2.1 dev wan0 src 192.0.2.10 uid 0 
+    cache 
+198.18.0.1 dev ts0 table 52 src 100.x.x.x uid 0 
+    cache 
+sent 1.1.1.1
+sent 223.5.5.5
+sent 198.18.0.1
+--- output counters:
+table inet path {
+	chain out { # handle 1
+		type filter hook output priority filter; policy accept;
+		ip daddr 1.1.1.1 oifname "ts0" counter packets 1 bytes 48 # handle 2
+		ip daddr 1.1.1.1 oifname "wan0" counter packets 0 bytes 0 # handle 3
+		ip daddr 223.5.5.5 oifname "wan0" counter packets 1 bytes 48 # handle 4
+		ip daddr 198.18.0.1 oifname "ts0" counter packets 1 bytes 48 # handle 5
+	}
+}
+RESULT 1.1.1.1_ts0_packets=1 1.1.1.1_wan0_packets=0 223.5.5.5_wan0_packets=1 198.18.0.1_ts0_packets=1
+rc=0

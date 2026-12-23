@@ -1,0 +1,87 @@
+
+===== atomic-rollback-and-replace =====
+
+$ unshare -Urn bash -c ...
+v1_rc=0
+--- v1 installed:
+table inet sp {
+	chain out {
+		type nat hook output priority dstnat; policy accept;
+		tcp dport 8080 redirect to :17890
+	}
+}
+/home/<user>/.cache/shadowpass/v2bad.nft:5:37-37: Error: syntax error, unexpected newline
+add rule inet sp out this is invalid
+                                    ^
+v2bad_rc=1
+--- after failed replace (must still be v1):
+table inet sp {
+	chain out {
+		type nat hook output priority dstnat; policy accept;
+		tcp dport 8080 redirect to :17890
+	}
+}
+v2_rc=0
+--- after successful replace:
+table inet sp {
+	chain out {
+		type nat hook output priority dstnat; policy accept;
+		tcp dport 8081 redirect to :17891
+	}
+}
+Error: Could not process rule: No such file or directory
+delete table inet does_not_exist
+                  ^^^^^^^^^^^^^^
+delete_missing_rc=1
+rc=0
+
+
+===== table-ownership-comment =====
+
+$ unshare -Urn bash -c ...
+--- ownership comment at creation:
+table inet sp {
+	comment "managed-by=shadowpass"
+	chain out {
+		comment "managed-by=shadowpass"
+		type nat hook output priority dstnat; policy accept;
+	}
+}
+--- re-adding the table with a different comment leaves the original unchanged:
+re_add_rc=0
+table inet sp {
+	comment "managed-by=shadowpass"
+	chain out {
+		comment "managed-by=shadowpass"
+		type nat hook output priority dstnat; policy accept;
+	}
+}
+rc=0
+
+
+===== reload-duplicate-start-and-abnormal-exit =====
+
+$ unshare -Urn bash -c ...
+--- first start (table absent):
+install_rc=0
+--- reload / duplicate start (atomic replace, applied twice):
+replace1_rc=0
+replace2_rc=0
+--- rule count after two replaces (must be 1):
+table inet sp { # handle 3
+	chain out { # handle 1
+		type nat hook output priority dstnat; policy accept;
+		tcp dport 8080 redirect to :17890 # handle 2
+	}
+}
+--- abnormal exit: a process installs rules and is killed; rules stay in kernel:
+background process killed, table still present:
+table inet sp {
+	chain out {
+		type nat hook output priority dstnat; policy accept;
+		tcp dport 8080 redirect to :17890
+	}
+}
+--- explicit cleanup removes only our table:
+cleanup_rc=0
+rc=0

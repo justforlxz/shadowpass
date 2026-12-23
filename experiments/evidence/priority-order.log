@@ -1,0 +1,85 @@
+
+===== smaller-priority-runs-earlier =====
+
+### smaller-priority-runs-earlier
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/priority-order.sh
+table inet t {
+	chain a {
+		type filter hook output priority filter + 10; policy accept;
+		meta nftrace set 1
+	}
+
+	chain b {
+		type filter hook output priority -50; policy accept;
+		meta nftrace set 1
+	}
+
+	chain c {
+		type filter hook output priority filter; policy accept;
+		meta nftrace set 1
+	}
+}
+--- observed execution order:
+b
+c
+a
+rc=0
+
+
+===== equal-priority-order-is-not-guaranteed =====
+
+### equal-priority-order-is-not-guaranteed
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/same-priority.sh
+--- chain creation order and priority:
+t x prio= 5 handle= 1
+t y prio= 5 handle= 2
+--- observed execution order:
+y
+x
+rc=0
+
+
+===== cross-family-equal-priority =====
+
+### cross-family-equal-priority
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/cross-family-priority.sh
+--- both chains use priority 5, in two different families
+creation_order=ip-first observed=inet t6 o,ip t4 o
+creation_order=inet-first observed=ip t4 o,inet t6 o
+--- JSON view (both are in one shared output ordering space):
+inet t6 o prio= 5
+ip t4 o prio= 5
+rc=0
+
+
+===== iptables-nft-nat-output-chain-is-visible-in-json =====
+
+### iptables-nft-nat-output-chain-is-visible-in-json
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/iptables-nft-chain.sh
+iptables_nft_rc=0
+--- nft JSON view of the iptables-nft chain:
+family=ip table=nat name=OUTPUT type=nat prio=-100
+--- text view:
+# Warning: table ip nat is managed by iptables-nft, do not touch!
+table ip nat { # handle 1
+	chain OUTPUT { # handle 1
+		type nat hook output priority dstnat; policy accept;
+		tcp dport 8080 counter packets 0 bytes 0 redirect to :17890 # handle 2
+	}
+}
+rc=0
+
+
+===== probe-chain-insert-and-remove =====
+
+### probe-chain-insert-and-remove
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/probe-chain.sh
+probe_add_rc=0
+{'family': 'inet', 'table': 'shadowpass_probe', 'name': 'p', 'handle': 1, 'type': 'filter', 'hook': 'output', 'prio': -155, 'policy': 'accept'}
+probe_remove_rc=0
+table inet sp {
+	chain out {
+		type nat hook output priority dstnat; policy accept;
+	}
+}
+rc=0

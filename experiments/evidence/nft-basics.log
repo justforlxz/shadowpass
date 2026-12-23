@@ -1,0 +1,77 @@
+
+===== nat-output-chain-and-redirect =====
+
+### nat-output-chain-and-redirect
+$ unshare -Urn bash -c $'\nset -x\nnft add table inet sp\nnft add chain inet sp out "{ type nat hook output priority -100; policy accept; }"\nnft add rule inet sp out tcp dport 8080 redirect to :17890\nnft list ruleset\n'
++ nft add table inet sp
++ nft add chain inet sp out '{ type nat hook output priority -100; policy accept; }'
++ nft add rule inet sp out tcp dport 8080 redirect to :17890
++ nft list ruleset
+table inet sp {
+	chain out {
+		type nat hook output priority dstnat; policy accept;
+		tcp dport 8080 redirect to :17890
+	}
+}
+rc=0
+
+
+===== idempotency-add-table-chain-rule =====
+
+### idempotency-add-table-chain-rule
+$ unshare -Urn bash -c $'\nset -x\nnft add table inet sp\nnft add table inet sp\nnft add chain inet sp out "{ type nat hook output priority -100; policy accept; }"\nnft add chain inet sp out "{ type nat hook output priority -100; policy accept; }"\nnft add rule inet sp out tcp dport 8080 redirect to :17890\nnft add rule inet sp out tcp dport 8080 redirect to :17890\nnft list ruleset\n'
++ nft add table inet sp
++ nft add table inet sp
++ nft add chain inet sp out '{ type nat hook output priority -100; policy accept; }'
++ nft add chain inet sp out '{ type nat hook output priority -100; policy accept; }'
++ nft add rule inet sp out tcp dport 8080 redirect to :17890
++ nft add rule inet sp out tcp dport 8080 redirect to :17890
++ nft list ruleset
+table inet sp {
+	chain out {
+		type nat hook output priority dstnat; policy accept;
+		tcp dport 8080 redirect to :17890
+		tcp dport 8080 redirect to :17890
+	}
+}
+rc=0
+
+
+===== table-and-chain-comments-json =====
+
+### table-and-chain-comments-json
+$ unshare -Urn bash -c $'\nnft add table inet sp2 "{ comment \\"managed-by=shadowpass\\"; }"\nnft add chain inet sp2 out "{ type nat hook output priority -100; policy accept; comment \\"managed-by=shadowpass\\"; }"\nnft list ruleset\nnft -j list ruleset | python3 -c "\nimport sys, json\nd = json.load(sys.stdin)\nfor o in d[\\"nftables\\"]:\n    if \\"table\\" in o and o[\\"table\\"][\\"family\\"] == \\"inet\\":\n        print(\\"TABLE\\", o[\\"table\\"])\n    if \\"chain\\" in o and o[\\"chain\\"][\\"family\\"] == \\"inet\\":\n        print(\\"CHAIN\\", o[\\"chain\\"])\n"\n'
+table inet sp2 {
+	comment "managed-by=shadowpass"
+	chain out {
+		comment "managed-by=shadowpass"
+		type nat hook output priority dstnat; policy accept;
+	}
+}
+TABLE {'family': 'inet', 'name': 'sp2', 'handle': 1, 'comment': 'managed-by=shadowpass'}
+CHAIN {'family': 'inet', 'table': 'sp2', 'name': 'out', 'handle': 1, 'comment': 'managed-by=shadowpass', 'type': 'nat', 'hook': 'output', 'prio': -100, 'policy': 'accept'}
+rc=0
+
+
+===== nat-priority-bounds =====
+
+### nat-priority-bounds
+$ unshare -Urn bash -c $'\nfor p in -201 -200 -199 -150 -100 0 50 100; do\n  nft delete table inet bound 2>/dev/null || true\n  nft add table inet bound\n  out=$(nft add chain inet bound out "{ type nat hook output priority $p; policy accept; }" 2>&1)\n  rc=$?\n  echo "priority=$p rc=$rc ${out//$\'\\n\'/ | }"\n  nft delete table inet bound 2>/dev/null || true\ndone\n'
+priority=-201 rc=1 Error: Chains of type "nat" must have a priority value above -200 | add chain inet bound out { type nat hook output priority -201; policy accept; } |                                                 ^^^^^^^^^^^^^
+priority=-200 rc=1 Error: Chains of type "nat" must have a priority value above -200 | add chain inet bound out { type nat hook output priority -200; policy accept; } |                                                 ^^^^^^^^^^^^^
+priority=-199 rc=0 
+priority=-150 rc=0 
+priority=-100 rc=0 
+priority=0 rc=0 
+priority=50 rc=0 
+priority=100 rc=0 
+rc=0
+
+
+===== priority-probe-via-json =====
+
+### priority-probe-via-json
+$ unshare -Urn bash -c $'\nnft add table inet sp\nnft add chain inet sp out "{ type nat hook output priority -100; policy accept; }"\nnft add table inet other\nnft add chain inet other c "{ type filter hook output priority 0; policy accept; }"\nnft -j list ruleset | python3 -c "\nimport sys, json\nd = json.load(sys.stdin)\nfor o in d[\\"nftables\\"]:\n    c = o.get(\\"chain\\")\n    if c:\n        print(\\"chain\\", c[\\"family\\"], c[\\"table\\"], c[\\"name\\"], \\"hook=\\", c.get(\\"hook\\"), \\"prio=\\", c.get(\\"prio\\"))\n"\n'
+chain inet sp out hook= output prio= -100
+chain inet other c hook= output prio= 0
+rc=0

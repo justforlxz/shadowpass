@@ -1,0 +1,23 @@
+PASS 1 transparent-capture-plain-curl
+PASS 2 direct-success-no-proxy
+PASS 3 connect-failure-fallback
+PASS 4 client-hello-rst-fallback-once
+PASS 5 client-hello-fragmentation
+PASS 6 early-record-not-duplicated
+PASS 7 first-byte-rst-no-fallback
+PASS 8 non-tls-behavior
+  info: second table shadowpass2 runtime priority=-101
+PASS 9 fallback-non200-fail-fast
+PASS 10 cache-ttl-reprobe
+PASS 11 ipv4-ipv6
+PASS 12 bypass-rules
+PASS 13 concurrency-close-halfclose-no-leak
+PASS 14 duplicate-start-reload-restart
+PASS 15 owned-priority-drift-refused-remove-install
+PASS 16 uid-exclusion-real-traffic
+PASS 17 fallback-proxy-outbound-not-recaptured
+PASS cleanup-sigterm-removes-table
+PASS cleanup-removes-control-socket
+SKIP optional-mihomo-coexistence: mihomo not installed (optional per handoff)
+SKIP optional-cgroup-exclusion: cgroup exclusion is not implemented in this MVP (skuid and SO_MARK only)
+E2E SUMMARY: PASS=19 FAIL=0 SKIP_OPTIONAL=2

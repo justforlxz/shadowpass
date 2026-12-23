@@ -1,0 +1,81 @@
+
+===== tproxy-hook-support =====
+
+$ unshare -Urn bash -c ...
+--- tproxy in nat OUTPUT
+Error: Could not process rule: Operation not supported
+add rule inet t natout tcp dport 8080 tproxy to :17890
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+nat_output_tproxy_rc=1
+--- tproxy in filter OUTPUT
+Error: Could not process rule: Operation not supported
+add rule inet t fout tcp dport 8080 tproxy to :17890
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+filter_output_tproxy_rc=1
+--- tproxy in filter PREROUTING (mangle)
+prerouting_tproxy_rc=0
+table inet t {
+	chain natout {
+		type nat hook output priority dstnat; policy accept;
+	}
+
+	chain fout {
+		type filter hook output priority filter; policy accept;
+	}
+
+	chain pre {
+		type filter hook prerouting priority mangle; policy accept;
+		tcp dport 8080 tproxy to :17890
+	}
+}
+rc=0
+
+
+===== mark-policy-routing-does-not-capture-local-output =====
+
+$ unshare -Urn bash -c ...
+local 198.51.100.7 dev lo table 100 src 198.51.100.7 mark 1 uid 0 
+    cache <local> 
+--- counters after a local connect attempt (mark set by nft OUTPUT):
+connect: ERROR TimeoutError('timed out')
+elapsed=1.50s
+table inet t {
+	chain mout {
+		type filter hook output priority mangle; policy accept;
+		meta mark set 0x00000001 tcp dport 8080 counter packets 1 bytes 60
+	}
+
+	chain pre {
+		type filter hook prerouting priority mangle; policy accept;
+		tcp dport 8080 counter packets 0 bytes 0 tproxy to :17890
+	}
+}
+0:	from all lookup local
+32765:	from all fwmark 0x1 lookup 100
+32766:	from all lookup main
+32767:	from all lookup default
+rc=0
+
+
+===== so-mark-route-lookup-vs-connect =====
+
+$ unshare -Urn bash -c ...
+--- ip route get with mark:
+local 198.51.100.7 dev lo table 100 src 198.51.100.7 mark 1 uid 0 
+    cache <local> 
+--- python connect with SO_MARK:
+connect ERROR OSError(101, 'Network is unreachable')
+rc=0
+
+
+===== local-route-with-src-and-transparent-listener =====
+
+$ unshare -Urn bash -c ...
+connect with SO_MARK + src route: OK
+transparent listener accepted peer ('198.51.100.1', 59716) local ('198.51.100.7', 8080)
+--- ip rule:
+0:	from all lookup local
+32765:	from all fwmark 0x1 lookup 100
+32766:	from all lookup main
+32767:	from all lookup default
+rc=0

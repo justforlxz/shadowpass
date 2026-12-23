@@ -1,0 +1,43 @@
+[Unit]
+Description=shadowpass transparent smart proxy
+Documentation=https://github.com/justforlxz/shadowpass
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=shadowpass
+Group=shadowpass
+RuntimeDirectory=shadowpass
+RuntimeDirectoryMode=0750
+ExecStartPre=/usr/bin/shadowpass --config /etc/shadowpass/config.toml check-config
+ExecStart=/usr/bin/shadowpass --config /etc/shadowpass/config.toml run
+# Best-effort stale table cleanup if the daemon was killed before its own
+# graceful shutdown handler ran. The command only removes a table whose
+# ownership comment matches managed-by=shadowpass.
+ExecStopPost=-/usr/bin/shadowpass --config /etc/shadowpass/config.toml firewall remove
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=10s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=shadowpass
+
+# Minimal capabilities: nftables table management at startup/cleanup and
+# SO_MARK on upstream sockets require CAP_NET_ADMIN. The listener ports are
+# unprivileged, so CAP_NET_BIND_SERVICE is not needed.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/run/shadowpass
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

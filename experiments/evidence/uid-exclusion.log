@@ -1,0 +1,18 @@
+
+===== uid-based-exclusion =====
+
+$ unshare --user --map-users=0:<uid>:1 --map-users=1000:<id>:1 --map-groups=0:<uid>:1 --map-groups=1000:<id>:1 --net bash /home/<user>/.cache/shadowpass/uid-exclusion-inner.sh
+--- UID 1000 client to 127.0.0.1:8080 must bypass REDIRECT
+uid1000 client connected OK
+DIRECT accepted ('127.0.0.1', 58632)
+--- unmarked root client to 192.0.2.1:8080 must still be redirected
+RESULT mode=v4-roundtrip listen=127.0.0.1:17890 dst=192.0.2.1:8080 count=1 accepted=1 ok=1 wrong=0 errors=0 client_errors=0 sample=local=127.0.0.1:17890 orig=192.0.2.1:8080
+--- counters (the first rule must show a nonzero packet count):
+table inet sp {
+	chain out { # handle 1
+		type nat hook output priority dstnat; policy accept;
+		meta skuid 1000 counter packets 1 bytes 60 return # handle 2
+		tcp dport 8080 redirect to :17890 # handle 3
+	}
+}
+rc=0

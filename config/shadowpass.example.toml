@@ -1,0 +1,69 @@
+# shadowpass example configuration.
+# Copy to /etc/shadowpass/config.toml and adjust capture ports/CIDRs to your
+# environment. By default the firewall captures nothing until capture_ports
+# (and optionally capture_cidrs) are configured.
+
+[listener]
+# Transparent listener bound on loopback. IPv6 uses the same port on [::1]
+# unless ipv6_address is set explicitly.
+address = "127.0.0.1:17890"
+max_connections = 4096
+
+[upstream]
+# Only HTTP CONNECT proxies are supported in this MVP.
+kind = "http-connect"
+address = "127.0.0.1:17891"
+connect_timeout_ms = 3000
+response_timeout_ms = 3000
+max_response_bytes = 8192
+
+[firewall]
+# nftables inet table owned by shadowpass. Priority "auto" probes the host
+# ruleset at runtime and picks a safe nat output priority (> kernel nat lower
+# bound -200 and after host mangle OUTPUT, before any Mihomo chain).
+enabled = true
+table = "shadowpass"
+chain = "output"
+priority = "auto"
+capture_protocols = ["tcp"]
+# Example document-range targets only; replace with the ports you want to
+# transparently proxy.
+capture_ports = [18080, 18444]
+capture_cidrs = []
+# Production prerequisite for an external upstream proxy (e.g. Mihomo):
+# run the proxy under its own UID and list that UID here so proxy outbound
+# node connections emit `meta skuid <proxy_uid> counter return` before capture
+# rules and are never redirected back into shadowpass's listener. SO_MARK only
+# tags shadowpass's own sockets. Verify with `shadowpass firewall check` and
+# `nft list chain inet shadowpass output`. Test/e2e uses UID 1000.
+exclude_uids = []
+exclude_cidrs = []
+exclude_ports = []
+
+[probe]
+# Direct connect timeout before falling back to the upstream proxy.
+connect_timeout_ms = 1000
+# Time allowed for a complete ClientHello before committing to DIRECT.
+client_hello_timeout_ms = 800
+max_client_hello_bytes = 16384
+# Time to wait for the DIRECT server's first byte before committing.
+server_first_byte_timeout_ms = 1000
+max_early_data_bytes = 65536
+
+[cache]
+enabled = true
+max_entries = 1024
+reset_ttl_seconds = 300
+timeout_ttl_seconds = 60
+
+[logging]
+level = "info"
+# When false (default), target addresses and SNI are redacted in logs.
+log_targets = false
+
+[control]
+socket_path = "/run/shadowpass/control.sock"
+
+[limits]
+# 0 disables the relay idle timeout.
+relay_idle_timeout_ms = 0
