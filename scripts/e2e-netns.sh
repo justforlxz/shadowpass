@@ -18,11 +18,36 @@ if [[ "${SP_E2E_INSIDE:-}" != "1" ]]; then
         echo "SKIP: unshare not available"
         exit 77
     fi
+    E2E_UID_MAP=0
+    E2E_UID_SKIP_REASON=""
+    E2E_ME_UID=$(id -u)
+    E2E_ME_GID=$(id -g)
+    E2E_SUBUID=""
+    if [[ -r /etc/subuid ]]; then
+        E2E_SUBUID=$(awk -F: -v u="$(id -un)" '$1==u {print $2; exit}' /etc/subuid)
+    fi
+    if [[ -z "${E2E_SUBUID:-}" ]]; then
+        E2E_UID_SKIP_REASON="no /etc/subuid range for current user"
+    elif ! command -v setpriv >/dev/null 2>&1; then
+        E2E_UID_SKIP_REASON="setpriv is not available"
+    elif unshare --user --map-users="0:$E2E_ME_UID:1" --map-users="1000:$E2E_SUBUID:1" \
+        --map-groups="0:$E2E_ME_GID:1" --map-groups="1000:$E2E_SUBUID:1" --net true >/dev/null 2>&1; then
+        E2E_UID_MAP=1
+    else
+        E2E_UID_SKIP_REASON="unshare --user --map-users with a second UID is unavailable"
+    fi
+    if (( E2E_UID_MAP == 1 )); then
+        exec unshare --user --map-users="0:$E2E_ME_UID:1" --map-users="1000:$E2E_SUBUID:1" \
+            --map-groups="0:$E2E_ME_GID:1" --map-groups="1000:$E2E_SUBUID:1" --net \
+            env SP_E2E_INSIDE=1 SP_E2E_UID_MAP=1 SP_E2E_UID_SKIP_REASON="" BASE_DIR="$BASE_DIR" \
+            bash "$0" "$@"
+    fi
     if ! unshare -Urn true >/dev/null 2>&1; then
         echo "SKIP: rootless unshare -Urn unavailable (no user namespaces or CAP_SYS_ADMIN)"
         exit 77
     fi
-    exec unshare -Urn env SP_E2E_INSIDE=1 BASE_DIR="$BASE_DIR" bash "$0" "$@"
+    exec unshare -Urn env SP_E2E_INSIDE=1 SP_E2E_UID_MAP=0 \
+        SP_E2E_UID_SKIP_REASON="$E2E_UID_SKIP_REASON" BASE_DIR="$BASE_DIR" bash "$0" "$@"
 fi
 
 unset http_proxy https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy || true
@@ -75,6 +100,7 @@ cleanup() {
     fi
     nft delete table inet shadowpass 2>/dev/null
     nft delete table inet shadowpass2 2>/dev/null
+    nft delete table inet shadowpass_drift 2>/dev/null
     if [[ "${SP_E2E_KEEP_WORK:-0}" != "1" ]]; then rm -rf "$WORK" 2>/dev/null || rm -rf "$WORK" 2>/dev/null || true; fi
     exit "$rc"
 }
@@ -306,7 +332,7 @@ priority = "auto"
 capture_protocols = ["tcp"]
 capture_ports = [18080, 18082, 18083, 18084, 18085, 18086, 18087, 18088, 18089, 18443, 18445, 18446, 18447, 18448, 18449]
 capture_cidrs = ["198.51.100.0/24", "2001:db8:1::/64", "127.0.0.0/8", "10.0.0.0/8"]
-exclude_uids = []
+exclude_uids = [1000]
 exclude_cidrs = ["198.51.100.99/32", "203.0.113.0/24"]
 exclude_ports = [18084]
 
@@ -990,8 +1016,14 @@ case14() {
     local rc out body
     out=$(timeout 3 "$SP_BIN" --config "$CFG" run 2>&1)
     rc=$?
+    if (( rc == 124 )); then
+        case_fail "duplicate daemon timed out instead of failing fast (rc=124)"
+    fi
     if (( rc == 0 )); then
         case_fail "duplicate daemon unexpectedly succeeded"
+    fi
+    if ! grep -qE 'another shadowpass instance|control socket lock' <<<"$out"; then
+        case_fail "duplicate daemon rejection lacks instance-lock message: $out"
     fi
     if ! nft list table inet shadowpass >/dev/null 2>&1; then
         case_fail "duplicate daemon removed daemon1 table"
@@ -1033,6 +1065,137 @@ case14() {
     record_case "14 duplicate-start-reload-restart"
 }
 
+# --- case 15: owned-table priority drift refuses remove and reinstall ------
+case15() {
+    CASE_FAILED=0
+    local cfg3="$WORK/config3.toml" install_json prio drift_prio script out rc
+    local prio_before before after
+    cat >"$cfg3" <<EOF
+[listener]
+address = "127.0.0.1:17896"
+max_connections = 64
+
+[upstream]
+kind = "http-connect"
+address = "127.0.0.1:17891"
+connect_timeout_ms = 500
+response_timeout_ms = 1500
+max_response_bytes = 4096
+
+[firewall]
+enabled = true
+table = "shadowpass_drift"
+chain = "output"
+priority = "auto"
+capture_protocols = ["tcp"]
+capture_ports = [18090]
+capture_cidrs = ["198.51.100.30/32"]
+exclude_uids = []
+exclude_cidrs = []
+exclude_ports = []
+
+[probe]
+connect_timeout_ms = 500
+client_hello_timeout_ms = 400
+max_client_hello_bytes = 16384
+server_first_byte_timeout_ms = 500
+max_early_data_bytes = 4096
+
+[cache]
+enabled = true
+max_entries = 16
+reset_ttl_seconds = 1
+timeout_ttl_seconds = 1
+
+[logging]
+level = "info"
+log_targets = false
+
+[control]
+socket_path = "$WORK/control3.sock"
+EOF
+    install_json=$("$SP_BIN" --config "$cfg3" firewall install 2>"$WORK/case15-install.err")
+    if [[ $? -ne 0 ]]; then
+        case_fail "initial firewall install failed: $(cat "$WORK/case15-install.err")"
+    else
+        prio=$(jq -r '.priority' <<<"$install_json")
+        script=$(jq -r '.script' <<<"$install_json")
+        drift_prio=$((prio + 1))
+        if (( drift_prio >= 0 )); then drift_prio=$((prio - 1)); fi
+        nft delete table inet shadowpass_drift
+        if ! sed "s/priority $prio;/priority $drift_prio;/" <<<"$script" | nft -f - 2>"$WORK/case15-nft.err"; then
+            case_fail "could not apply drifted table: $(cat "$WORK/case15-nft.err")"
+        fi
+        prio_before=$(nft -j list table inet shadowpass_drift 2>/dev/null | jq -r '[.nftables[] | select(.chain) | .chain.prio][0]')
+        numeq "drift table priority rewritten" "$prio_before" "$drift_prio"
+        before=$(nft -j list table inet shadowpass_drift 2>/dev/null | jq -S . | sha256sum)
+
+        out=$("$SP_BIN" --config "$cfg3" firewall remove 2>&1)
+        rc=$?
+        if (( rc == 0 )); then
+            case_fail "firewall remove accepted drifted table priority"
+        fi
+        if ! grep -q "priority is" <<<"$out" || ! grep -q "expected" <<<"$out"; then
+            case_fail "firewall remove drift refusal lacks priority diagnostic: $out"
+        fi
+        if ! nft list table inet shadowpass_drift >/dev/null 2>&1; then
+            case_fail "firewall remove deleted drifted table"
+        fi
+        after=$(nft -j list table inet shadowpass_drift 2>/dev/null | jq -S . | sha256sum)
+        eq "table unchanged after refused remove" "$after" "$before"
+
+        out=$("$SP_BIN" --config "$cfg3" firewall install 2>&1)
+        rc=$?
+        if (( rc == 0 )); then
+            case_fail "firewall install overwrote drifted table priority"
+        fi
+        if ! grep -q "priority is" <<<"$out" || ! grep -q "expected" <<<"$out"; then
+            case_fail "firewall install drift refusal lacks priority diagnostic: $out"
+        fi
+        if ! nft list table inet shadowpass_drift >/dev/null 2>&1; then
+            case_fail "firewall install deleted drifted table"
+        fi
+        after=$(nft -j list table inet shadowpass_drift 2>/dev/null | jq -S . | sha256sum)
+        eq "table unchanged after refused reinstall" "$after" "$before"
+        if [[ -e "$WORK/control3.sock" ]]; then
+            case_fail "firewall CLI drift refusal touched control socket"
+        fi
+        nft delete table inet shadowpass_drift 2>/dev/null
+    fi
+    record_case "15 owned-priority-drift-refused-remove-install"
+}
+
+# --- case 16: UID exclusion real traffic with a mapped second UID -----------
+case16() {
+    CASE_FAILED=0
+    local acc0 req0 acc1 req1 acc2 req2 body body2
+    acc0=$(main_stat accepted)
+    req0=$(origin_field "$WORK/http_direct.json" requests)
+    if ! body=$(setpriv --reuid=1000 --regid=1000 --clear-groups curl -q -sS --max-time 5 "http://198.51.100.10:18080/case16-uid-excluded" 2>&1); then
+        case_fail "uid 1000 bypass curl failed: $body"
+    fi
+    eq "uid1000 bypass body" "$body" "DIRECT_OK"
+    sleep_short
+    acc1=$(main_stat accepted)
+    req1=$(origin_field "$WORK/http_direct.json" requests)
+    numeq "uid1000 excluded accepted delta" "$((acc1 - acc0))" 0
+    numeq "uid1000 bypass origin requests delta" "$((req1 - req0))" 1
+
+    if ! body2=$(curl -sS --max-time 5 "http://198.51.100.10:18080/case16-uid-control" 2>&1); then
+        case_fail "root control curl failed: $body2"
+    fi
+    eq "root control body" "$body2" "DIRECT_OK"
+    sleep_short
+    acc2=$(main_stat accepted)
+    req2=$(origin_field "$WORK/http_direct.json" requests)
+    numeq "root control accepted delta" "$((acc2 - acc1))" 1
+    numeq "root control origin requests delta" "$((req2 - req1))" 1
+    if ! grep -q 'meta skuid 1000' <<<"$(nft list chain inet shadowpass output 2>/dev/null)"; then
+        case_fail "nft table missing meta skuid 1000 return rule"
+    fi
+    record_case "16 uid-exclusion-real-traffic"
+}
+
 case1
 case2
 case3
@@ -1047,6 +1210,12 @@ case11
 case12
 case13
 case14
+case15
+if [[ "${SP_E2E_UID_MAP:-0}" == "1" ]]; then
+    case16
+else
+    UID_SKIPPED=1
+fi
 
 # --- daemon SIGTERM cleanup check -----------------------------------------
 if kill -TERM "$DAEMON" 2>/dev/null; then
@@ -1082,8 +1251,10 @@ else
     echo "SKIP optional-mihomo-coexistence: mihomo not installed (optional per handoff)"
 fi
 SKIP_OPTIONAL=$((SKIP_OPTIONAL + 1))
-echo "SKIP optional-uid-exclusion: rootless netns maps only one UID; second-UID mapping requires /etc/subuid range and is not available in this environment"
-SKIP_OPTIONAL=$((SKIP_OPTIONAL + 1))
+if [[ "${UID_SKIPPED:-0}" == "1" ]]; then
+    echo "SKIP optional-uid-exclusion: ${SP_E2E_UID_SKIP_REASON:-second UID mapping unavailable}"
+    SKIP_OPTIONAL=$((SKIP_OPTIONAL + 1))
+fi
 echo "SKIP optional-cgroup-exclusion: cgroup exclusion is not implemented in this MVP (skuid and SO_MARK only)"
 SKIP_OPTIONAL=$((SKIP_OPTIONAL + 1))
 

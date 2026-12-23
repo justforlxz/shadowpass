@@ -8,7 +8,9 @@ use crate::control::{
     bind_control_listener, cleanup_control_socket, ensure_control_dir, send_control_request,
     serve_control_listener, ControlRequest,
 };
-use crate::firewall::{check_firewall, install_firewall, remove_firewall, FirewallSpec};
+use crate::firewall::{
+    check_firewall, install_firewall, remove_firewall, remove_firewall_at_priority, FirewallSpec,
+};
 use crate::observability::sanitize_token;
 use crate::platform::linux::{acquire_instance_lock, probe_self_mark};
 use crate::runtime::SharedState;
@@ -132,8 +134,8 @@ pub async fn execute(cli: Cli) -> Result<String, CliError> {
         } => {
             let cfg = load_config(&cli.config)?;
             let spec = FirewallSpec::from_config(&cfg);
-            let report =
-                remove_firewall(&spec, None).map_err(|e| CliError::Firewall(e.to_string()))?;
+            let report = remove_firewall(&spec, &cfg.firewall.priority)
+                .map_err(|e| CliError::Firewall(e.to_string()))?;
             pretty(&report)
         }
         Command::Run => {
@@ -304,7 +306,7 @@ pub async fn run_daemon(config_path: &std::path::Path) -> Result<(), CliError> {
         ),
     }
     if let Some((spec, priority)) = firewall_spec {
-        match remove_firewall(&spec, Some(priority)) {
+        match remove_firewall_at_priority(&spec, priority) {
             Ok(report) => {
                 tracing::info!(
                     table = %report.table,

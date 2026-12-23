@@ -13,9 +13,10 @@ PASS 11 ipv4-ipv6
 PASS 12 bypass-rules
 PASS 13 concurrency-close-halfclose-no-leak
 PASS 14 duplicate-start-reload-restart
+PASS 15 owned-priority-drift-refused-remove-install
+PASS 16 uid-exclusion-real-traffic
 PASS cleanup-sigterm-removes-table
 PASS cleanup-removes-control-socket
 SKIP optional-mihomo-coexistence: mihomo not installed (optional per handoff)
-SKIP optional-uid-exclusion: rootless netns maps only one UID; second-UID mapping requires /etc/subuid range and is not available in this environment
 SKIP optional-cgroup-exclusion: cgroup exclusion is not implemented in this MVP (skuid and SO_MARK only)
-E2E SUMMARY: PASS=16 FAIL=0 SKIP_OPTIONAL=3
+E2E SUMMARY: PASS=18 FAIL=0 SKIP_OPTIONAL=2

@@ -163,6 +163,8 @@ pub struct FirewallCheck {
     pub comment: Option<String>,
     pub planned_priority: Option<i32>,
     pub priority_error: Option<String>,
+    pub structure_error: Option<String>,
+    pub priority_lower_bound_scope: String,
     pub priority_lower_bound: i32,
     pub occupied_output_priorities: Vec<i32>,
     pub mihomo_output_priority: Option<i32>,
@@ -618,6 +620,9 @@ pub fn output_priorities_ignoring(
     (occupied_vec, mihomo)
 }
 
+/// Raises the kernel nat floor only for negative-priority non-Mihomo output
+/// `route` (mangle) chains, plus `-100` when legacy nat OUTPUT has rules.
+/// Negative-priority non-route filter chains are intentionally not included.
 pub fn priority_lower_bound_exclusive(
     snap: &RulesetSnapshot,
     legacy: &LegacyInfo,
@@ -642,6 +647,33 @@ pub fn priority_lower_bound_exclusive(
         lower_bound = -100;
     }
     lower_bound
+}
+
+fn expected_owned_priority(
+    snap: &RulesetSnapshot,
+    legacy: &LegacyInfo,
+    spec: &FirewallSpec,
+    requested: &PriorityConfig,
+) -> Result<i32, FirewallError> {
+    let ignore_owned = Some(spec.table.as_str());
+    let (occupied, mihomo) = output_priorities_ignoring(snap, legacy, ignore_owned);
+    let lower_bound = priority_lower_bound_exclusive(snap, legacy, ignore_owned);
+    resolve_priority(requested, &occupied, mihomo, lower_bound)
+}
+
+fn plan_install(
+    snap: &RulesetSnapshot,
+    legacy: &LegacyInfo,
+    spec: &FirewallSpec,
+    requested: &PriorityConfig,
+    ownership: &TableOwnership,
+) -> Result<(i32, bool), FirewallError> {
+    let replace_existing = *ownership == TableOwnership::Owned;
+    let priority = expected_owned_priority(snap, legacy, spec, requested)?;
+    if replace_existing {
+        validate_table_structure(snap, spec, priority)?;
+    }
+    Ok((priority, replace_existing))
 }
 
 pub fn priority_is_safe(
@@ -868,7 +900,7 @@ fn apply_script(script: &str, context: &str) -> Result<(), FirewallError> {
 pub fn validate_table_structure(
     snap: &RulesetSnapshot,
     spec: &FirewallSpec,
-    expected_priority: Option<i32>,
+    expected_priority: i32,
 ) -> Result<(), FirewallError> {
     let chains: Vec<&ChainDetail> = snap
         .all_chains
@@ -903,16 +935,14 @@ pub fn validate_table_structure(
         table: spec.table.clone(),
         detail: format!("chain {} has no base priority", chain.name),
     })?;
-    if let Some(expected) = expected_priority {
-        if actual_priority != expected {
-            return Err(FirewallError::StructureMismatch {
-                table: spec.table.clone(),
-                detail: format!(
-                    "chain {} priority is {actual_priority}, expected {expected}",
-                    chain.name
-                ),
-            });
-        }
+    if actual_priority != expected_priority {
+        return Err(FirewallError::StructureMismatch {
+            table: spec.table.clone(),
+            detail: format!(
+                "chain {} priority is {actual_priority}, expected {expected_priority}; table left unchanged",
+                chain.name
+            ),
+        });
     }
     let rules: Vec<&RuleInfo> = snap
         .rules
@@ -967,7 +997,7 @@ fn verify_after_install(spec: &FirewallSpec, priority: i32) -> Result<(), Firewa
             spec.table
         )));
     }
-    validate_table_structure(&snap, spec, Some(priority))
+    validate_table_structure(&snap, spec, priority)
 }
 
 pub fn probe_state() -> Result<(RulesetSnapshot, LegacyInfo), FirewallError> {
@@ -991,12 +1021,24 @@ pub fn check_firewall(
     let (occupied, mihomo) = output_priorities_ignoring(&snap, &legacy, ignore_owned);
     let lower_bound = priority_lower_bound_exclusive(&snap, &legacy, ignore_owned);
     let plan = resolve_priority(requested, &occupied, mihomo, lower_bound);
+    let structure_error = if ownership == TableOwnership::Owned {
+        match plan.as_ref() {
+            Ok(priority) => validate_table_structure(&snap, spec, *priority)
+                .err()
+                .map(|error| error.to_string()),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     Ok(FirewallCheck {
         table: spec.table.clone(),
         ownership,
         comment,
         planned_priority: plan.as_ref().ok().copied(),
         priority_error: plan.err().map(|e| e.to_string()),
+        structure_error,
+        priority_lower_bound_scope: "kernel nat floor -200 raised only by negative-priority non-Mihomo output route (mangle) chains; legacy nat OUTPUT rules raise floor to -100; negative-priority non-route filter chains are not included".into(),
         priority_lower_bound: lower_bound,
         occupied_output_priorities: occupied,
         mihomo_output_priority: mihomo,
@@ -1022,18 +1064,7 @@ pub fn install_firewall(
             comment,
         });
     }
-    if ownership == TableOwnership::Owned {
-        validate_table_structure(&snap, spec, None)?;
-    }
-    let ignore_owned = if ownership == TableOwnership::Owned {
-        Some(spec.table.as_str())
-    } else {
-        None
-    };
-    let (occupied, mihomo) = output_priorities_ignoring(&snap, &legacy, ignore_owned);
-    let lower_bound = priority_lower_bound_exclusive(&snap, &legacy, ignore_owned);
-    let priority = resolve_priority(requested, &occupied, mihomo, lower_bound)?;
-    let replace_existing = ownership == TableOwnership::Owned;
+    let (priority, replace_existing) = plan_install(&snap, &legacy, spec, requested, &ownership)?;
     let script = gen_ruleset(spec, priority, replace_existing);
     apply_script(&script, "install")?;
     if let Err(verify_error) = verify_after_install(spec, priority) {
@@ -1060,14 +1091,13 @@ pub fn install_firewall(
     })
 }
 
-pub fn remove_firewall(
+fn remove_table_with_expected(
     spec: &FirewallSpec,
-    expected_priority: Option<i32>,
+    snap: &RulesetSnapshot,
+    expected_priority: i32,
 ) -> Result<RemoveReport, FirewallError> {
     let table = spec.table.as_str();
-    let json = list_ruleset_json()?;
-    let snap = parse_ruleset_json(&json)?;
-    let (ownership, comment) = table_ownership(&snap, table);
+    let (ownership, comment) = table_ownership(snap, table);
     match ownership {
         TableOwnership::Missing => Ok(RemoveReport {
             table: table.to_string(),
@@ -1078,7 +1108,7 @@ pub fn remove_firewall(
             comment,
         }),
         TableOwnership::Owned => {
-            validate_table_structure(&snap, spec, expected_priority)?;
+            validate_table_structure(snap, spec, expected_priority)?;
             let (code, _stdout, stderr) =
                 run_capture("nft", &["delete", "table", "inet", table], None)?;
             if code != 0 {
@@ -1098,6 +1128,29 @@ pub fn remove_firewall(
             })
         }
     }
+}
+
+pub fn remove_firewall(
+    spec: &FirewallSpec,
+    requested: &PriorityConfig,
+) -> Result<RemoveReport, FirewallError> {
+    let (snap, legacy) = probe_state()?;
+    let (ownership, _) = table_ownership(&snap, &spec.table);
+    let expected_priority = if ownership == TableOwnership::Owned {
+        expected_owned_priority(&snap, &legacy, spec, requested)?
+    } else {
+        0
+    };
+    remove_table_with_expected(spec, &snap, expected_priority)
+}
+
+pub fn remove_firewall_at_priority(
+    spec: &FirewallSpec,
+    expected_priority: i32,
+) -> Result<RemoveReport, FirewallError> {
+    let json = list_ruleset_json()?;
+    let snap = parse_ruleset_json(&json)?;
+    remove_table_with_expected(spec, &snap, expected_priority)
 }
 
 #[cfg(test)]
@@ -1365,7 +1418,7 @@ mod tests {
     fn structure_validation_rejects_external_chain_rule_and_priority_drift() {
         let spec = spec();
         let snap = valid_snapshot_for(&spec, -100);
-        assert!(validate_table_structure(&snap, &spec, Some(-100)).is_ok());
+        assert!(validate_table_structure(&snap, &spec, -100).is_ok());
 
         let mut extra_chain = snap.clone();
         extra_chain.all_chains.push(ChainDetail {
@@ -1378,14 +1431,14 @@ mod tests {
             policy: None,
         });
         assert!(matches!(
-            validate_table_structure(&extra_chain, &spec, Some(-100)),
+            validate_table_structure(&extra_chain, &spec, -100),
             Err(FirewallError::StructureMismatch { .. })
         ));
 
         let mut wrong_priority = snap.clone();
         wrong_priority.all_chains[0].prio = Some(-99);
         assert!(matches!(
-            validate_table_structure(&wrong_priority, &spec, Some(-100)),
+            validate_table_structure(&wrong_priority, &spec, -100),
             Err(FirewallError::StructureMismatch { .. })
         ));
 
@@ -1397,9 +1450,48 @@ mod tests {
             descriptor: RuleDescriptor::Other("redirect to :9999".into()),
         });
         assert!(matches!(
-            validate_table_structure(&extra_rule, &spec, Some(-100)),
+            validate_table_structure(&extra_rule, &spec, -100),
             Err(FirewallError::StructureMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn owned_priority_drift_is_rejected_by_plan_install_and_matching_priority_replaces() {
+        let spec = spec();
+        let legacy = LegacyInfo::default();
+        let auto = PriorityConfig::Named(PRIORITY_AUTO.to_string());
+        let fixed = PriorityConfig::Fixed(-100);
+
+        let matching = valid_snapshot_for(&spec, -100);
+        let (priority, replace) =
+            plan_install(&matching, &legacy, &spec, &auto, &TableOwnership::Owned).unwrap();
+        assert_eq!(priority, -100);
+        assert!(replace);
+        let (priority, replace) =
+            plan_install(&matching, &legacy, &spec, &fixed, &TableOwnership::Owned).unwrap();
+        assert_eq!(priority, -100);
+        assert!(replace);
+
+        let drifted = valid_snapshot_for(&spec, -99);
+        for requested in [&auto, &fixed] {
+            let err = plan_install(&drifted, &legacy, &spec, requested, &TableOwnership::Owned)
+                .unwrap_err();
+            match err {
+                FirewallError::StructureMismatch { detail, .. } => {
+                    assert!(
+                        detail.contains("priority is -99, expected -100"),
+                        "{detail}"
+                    );
+                }
+                other => panic!("expected structure mismatch, got {other:?}"),
+            }
+        }
+
+        let missing = valid_snapshot_for(&spec, -100);
+        let (priority, replace) =
+            plan_install(&missing, &legacy, &spec, &fixed, &TableOwnership::Missing).unwrap();
+        assert_eq!(priority, -100);
+        assert!(!replace);
     }
 
     #[test]
@@ -1417,7 +1509,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(validate_table_structure(&snap, &spec, Some(-100)).is_ok());
+        assert!(validate_table_structure(&snap, &spec, -100).is_ok());
         let json = serde_json::json!({
             "nftables": [
                 {"table": {"family": "inet", "name": "shadowpass", "comment": "managed-by=shadowpass"}},
