@@ -34,8 +34,6 @@ def _home(match: re.Match[str]) -> str:
     return "/home/<user>" + (match.group("rest") or "")
 
 
-def _home_placeholder(match: re.Match[str]) -> str:
-    return "/home/<user>" + (match.group("rest") or "")
 
 def _uid(match: re.Match[str]) -> str:
     # UID 0 is root; keep it readable, redact only real user UIDs.
@@ -74,7 +72,7 @@ REPLACEMENTS = (
     (re.compile(r"/home/(?!<user>)[A-Za-z0-9._@-]+(?P<rest>(?:/[^\s\"'`]*)?)"), _home),
     (
         re.compile(r"/home/<user>@[A-Za-z0-9._-]+(?P<rest>(?:/[^\s\"'`]*)?)"),
-        _home_placeholder,
+        _home,
     ),
     # The current account name and numeric UID are derived at runtime; the
     # literal values never live in this file. `--map-users/--map-groups`

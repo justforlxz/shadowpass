@@ -37,7 +37,13 @@ for s in "${scripts[@]}"; do
 done
 
 echo "=== re-applying redaction to all evidence logs ==="
-for log in "$EVIDENCE_DIR"/*.log; do
+shopt -s nullglob
+logs=("$EVIDENCE_DIR"/*.log)
+if ((${#logs[@]} == 0)); then
+    echo "error: no evidence logs found in $EVIDENCE_DIR" >&2
+    exit 1
+fi
+for log in "${logs[@]}"; do
     python3 "$REPO_ROOT/experiments/sanitize-evidence.py" "$log"
 done
 
@@ -47,7 +53,7 @@ if ! python3 "$REPO_ROOT/experiments/verify-evidence.py" --evidence "$EVIDENCE_D
 fi
 
 echo "=== evidence gate self-test ==="
-if ! python3 "$REPO_ROOT/experiments/verify-evidence.py" --self-test; then
+if ! python3 "$REPO_ROOT/experiments/verify-evidence.py" --evidence "$EVIDENCE_DIR" --self-test; then
     failed+=("verify-evidence.py --self-test")
 fi
 

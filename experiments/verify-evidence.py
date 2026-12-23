@@ -38,8 +38,7 @@ REQUIRED = {
         r"### kernel",
         r"Linux <host> .* x86_64",
         r"nftables v",
-        r"### pgrep -af \[m\]ihomo",
-        r"no mihomo process",
+        r"(?m)^none running$",
         r"### ip rule show",
     ],
     "host-nftables.log": [
@@ -61,8 +60,8 @@ REQUIRED = {
         r"### smaller-priority-runs-earlier",
         r"### equal-priority-order-is-not-guaranteed",
         r"### cross-family-equal-priority",
-        r"creation_order=ip-first observed=",
-        r"creation_order=inet-first observed=",
+        r"creation_order=ip-first observed=inet t6 o,ip t4 o",
+        r"creation_order=inet-first observed=ip t4 o,inet t6 o",
         r"### iptables-nft-nat-output-chain-is-visible-in-json",
         r"family=ip table=nat name=OUTPUT type=nat prio=-100",
         r"probe_add_rc=0",
@@ -137,6 +136,13 @@ LEAK_PATTERNS = (
     (r"\buid\s+(?!0\b)\d+\b", "concrete UID"),
     (r"/home/<user>@[A-Za-z0-9._-]+", "partially redacted home path"),
     (r"--map-(?:users|groups)=\d+:\d+:\d+", "unsanitized uid/gid mapping"),
+    (
+        r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?:/\d+)?\b",
+        "concrete CGNAT 100.64/10 address",
+    ),
+    (r"\b240e:[0-9a-fA-F:]*[0-9a-fA-F](?![:0-9a-fA-F])\b", "concrete 240e IPv6 address"),
+    (r"\bfd7a:[0-9a-fA-F:]*[0-9a-fA-F](?![:0-9a-fA-F])\b", "concrete fd7a IPv6 address"),
+    (r"\bfe80:[0-9a-fA-F:]*[0-9a-fA-F](?![:0-9a-fA-F])\b", "concrete fe80 IPv6 address"),
 )
 
 # Tool errors that are intentional negative-test results. Any other "Error:"
@@ -156,7 +162,12 @@ EXPECTED_RC1_LINES = (
     r"^priority=-(?:201|200) rc=1 ",
     r"^expected failure: conntrack entry expired after 4s, probe_rc=1$",
 )
-EXPECTED_BARE_RC1_COUNTS = {"host-facts.log": 2}
+# Bare `rc=1` is allowed only in the host-facts commands that fail without root
+# or passwordless sudo. On a root/passwordless-sudo host these legitimately
+# record rc=0, so the gate checks the command context instead of a fixed count.
+ALLOWED_BARE_RC1_BLOCKS = {
+    "host-facts.log": {"sudo-nopasswd-check", "nft -a list ruleset"},
+}
 
 
 def resolve_evidence(argv: list[str] | None = None) -> tuple[Path, bool]:
@@ -235,9 +246,12 @@ def check_errors(evidence: Path) -> list[str]:
     failures: list[str] = []
     for path in sorted(evidence.glob("*.log")):
         text = path.read_text(encoding="utf-8", errors="replace")
-        bare_rc1 = 0
+        block = ""
         for lineno, line in enumerate(text.splitlines(), 1):
             stripped = line.strip()
+            heading = re.match(r"^### (.*)$", stripped)
+            if heading:
+                block = heading.group(1).strip()
             if "Error:" in line and not any(
                 re.search(pattern, line) for pattern in EXPECTED_ERROR_LINES
             ):
@@ -246,18 +260,17 @@ def check_errors(evidence: Path) -> list[str]:
                 )
             if "rc=1" in line:
                 if re.fullmatch(r"rc=1", stripped):
-                    bare_rc1 += 1
+                    allowed = ALLOWED_BARE_RC1_BLOCKS.get(path.name, set())
+                    if block not in allowed:
+                        failures.append(
+                            f"{path.name}:{lineno}: unexpected bare rc=1 in block {block!r}"
+                        )
                 elif not any(
                     re.search(pattern, line) for pattern in EXPECTED_RC1_LINES
                 ):
                     failures.append(
                         f"{path.name}:{lineno}: unexpected rc=1 line: {stripped[:160]}"
                     )
-        expected = EXPECTED_BARE_RC1_COUNTS.get(path.name, 0)
-        if bare_rc1 != expected:
-            failures.append(
-                f"{path.name}: unexpected bare rc=1 count {bare_rc1} (expected {expected})"
-            )
     return failures
 
 def run_gate(evidence: Path) -> tuple[list[str], int]:
@@ -296,10 +309,9 @@ def run_gate(evidence: Path) -> tuple[list[str], int]:
     return [], 0
 
 
-def self_test() -> int:
-    source = DEFAULT_EVIDENCE
+def self_test(source: Path = DEFAULT_EVIDENCE) -> int:
     if not source.is_dir():
-        print(f"SELF-TEST FAIL: default evidence directory missing: {source}")
+        print(f"SELF-TEST FAIL: evidence directory missing: {source}")
         return 1
     cache = Path(
         os.environ.get("SHADOWPASS_CACHE_DIR", str(Path.home() / ".cache" / "shadowpass"))
@@ -316,56 +328,123 @@ def self_test() -> int:
         env = os.environ.copy()
         env["SHADOWPASS_EVIDENCE_DIR"] = str(redirected)
 
-        ok = subprocess.run(
-            [sys.executable, script], env=env, capture_output=True, text=True
-        )
+        def gate(args: list[str], run_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, script, *args],
+                env=run_env,
+                capture_output=True,
+                text=True,
+            )
+
+        ok = gate([], env)
         if ok.returncode != 0:
             failures.append("complete redirected directory did not pass")
             failures.append(ok.stdout.strip())
 
         (redirected / "v6only.log").unlink(missing_ok=True)
-        broken = subprocess.run(
-            [sys.executable, script], env=env, capture_output=True, text=True
-        )
+        broken = gate([], env)
         if broken.returncode == 0 or "v6only.log: missing" not in broken.stdout:
             failures.append("env override did not reject the broken redirected directory")
 
         # An explicit --evidence must win over a valid env value.
         env["SHADOWPASS_EVIDENCE_DIR"] = str(source)
-        arg_wins = subprocess.run(
-            [sys.executable, script, "--evidence", str(redirected)],
-            env=env,
-            capture_output=True,
-            text=True,
-        )
+        arg_wins = gate(["--evidence", str(redirected)], env)
         if arg_wins.returncode == 0 or "v6only.log: missing" not in arg_wins.stdout:
             failures.append("--evidence did not override SHADOWPASS_EVIDENCE_DIR")
+
+        # --self-test must use the selected evidence source, not the default.
+        # The probe source is a complete copy with one wrong cross-family order:
+        # a selected source fails, while ignoring it and using the default passes.
+        # SHADOWPASS_SELFTEST_CHILD stops recursive self-test spawning.
+        if os.environ.get("SHADOWPASS_SELFTEST_CHILD") != "1":
+            child_env = os.environ.copy()
+            child_env["SHADOWPASS_SELFTEST_CHILD"] = "1"
+            probe_source = Path(tmp) / "probe-source"
+            probe_source.mkdir()
+            for log in source.glob("*.log"):
+                shutil.copy2(log, probe_source / log.name)
+            probe_prio = probe_source / "priority-order.log"
+            probe_text = probe_prio.read_text(encoding="utf-8", errors="replace")
+            bad_probe = probe_text.replace(
+                "creation_order=ip-first observed=inet t6 o,ip t4 o",
+                "creation_order=ip-first observed=ip t4 o,inet t6 o",
+            )
+            if bad_probe == probe_text:
+                failures.append("self-test probe source missing expected cross-family line")
+            else:
+                probe_prio.write_text(bad_probe, encoding="utf-8")
+                selftest_arg = gate(
+                    ["--self-test", "--evidence", str(probe_source)], child_env
+                )
+                if selftest_arg.returncode == 0:
+                    failures.append("--self-test ignored --evidence")
+                env_probe = child_env.copy()
+                env_probe["SHADOWPASS_EVIDENCE_DIR"] = str(probe_source)
+                selftest_env = gate(["--self-test"], env_probe)
+                if selftest_env.returncode == 0:
+                    failures.append("--self-test ignored SHADOWPASS_EVIDENCE_DIR")
 
         # A benign-looking log that still carries an unexpected tool Error must fail.
         shutil.copy2(source / "v6only.log", redirected / "v6only.log")
         with (redirected / "routing-path-sim.log").open("a", encoding="utf-8") as fh:
             fh.write('\nError: any valid prefix is expected rather than "100.x.x.x/24".\n')
-        injected = subprocess.run(
-            [sys.executable, script, "--evidence", str(redirected)],
-            env=env,
-            capture_output=True,
-            text=True,
-        )
+        injected = gate(["--evidence", str(redirected)], env)
         if injected.returncode == 0 or "unexpected Error line" not in injected.stdout:
             failures.append("gate did not reject an unexpected Error line")
+        shutil.copy2(source / "routing-path-sim.log", redirected / "routing-path-sim.log")
+
+        # Wrong cross-family ordering must not pass with the old observed= prefix.
+        prio_path = redirected / "priority-order.log"
+        prio = prio_path.read_text(encoding="utf-8", errors="replace")
+        bad_prio = prio.replace(
+            "creation_order=ip-first observed=inet t6 o,ip t4 o",
+            "creation_order=ip-first observed=ip t4 o,inet t6 o",
+        )
+        if bad_prio == prio:
+            failures.append("priority-order.log fixture missing expected cross-family line")
+        else:
+            prio_path.write_text(bad_prio, encoding="utf-8")
+            bad_order = gate(["--evidence", str(redirected)], env)
+            if (
+                bad_order.returncode == 0
+                or "priority-order.log: missing pattern" not in bad_order.stdout
+            ):
+                failures.append("gate did not reject a wrong cross-family order")
+            shutil.copy2(source / "priority-order.log", prio_path)
+
+        # A real Mihomo process line must fail instead of matching command echo.
+        host_path = redirected / "host-facts.log"
+        host = host_path.read_text(encoding="utf-8", errors="replace")
+        bad_host = re.sub(
+            r"(?m)^none running$", "999999 mihomo -d /etc/mihomo", host, count=1
+        )
+        if bad_host == host:
+            failures.append("host-facts.log fixture missing none running marker")
+        else:
+            host_path.write_text(bad_host, encoding="utf-8")
+            mihomo = gate(["--evidence", str(redirected)], env)
+            if (
+                mihomo.returncode == 0
+                or "host-facts.log: missing pattern" not in mihomo.stdout
+            ):
+                failures.append("gate did not reject a running mihomo process")
+            shutil.copy2(source / "host-facts.log", host_path)
     if failures:
         print("SELF-TEST FAILED")
         for item in failures:
             print(" -", item)
         return 1
-    print("SELF-TEST PASSED: env and --evidence both redirect the gate")
+    print(
+        "SELF-TEST PASSED: env/--evidence redirect the gate; self-test "
+        "honors selection; wrong order and mihomo process are rejected"
+    )
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     evidence, run_self_test = resolve_evidence(argv)
     if run_self_test:
-        return self_test()
+        return self_test(evidence)
     _, rc = run_gate(evidence)
     return rc
 

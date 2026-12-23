@@ -12,6 +12,9 @@ performs an explicit root read-only capture.
 ## Requirements
 
 - `unshare` with unprivileged user namespaces enabled
+- an `/etc/subuid` entry for the current user (required by `uid-exclusion.sh`
+  to map a second UID; the script exits with an explicit error if no range is
+  available)
 - `nft` (tested with nftables v1.1.3), `iptables-nft` for the iptables-nft
   chain-visibility case
 - `ip` (iproute2)
@@ -31,15 +34,21 @@ performs an explicit root read-only capture.
 
 `run-all.sh` runs every network-mutating experiment plus `host-facts.sh`,
 re-applies redaction to all evidence logs, and runs `verify-evidence.py` as an
-evidence gate. The gate is explicitly pointed at `SHADOWPASS_EVIDENCE_DIR` (or
-the default `experiments/evidence`); a separate `--self-test` proves that a
-redirected directory is really the one being checked. It exits non-zero if any
-script, the evidence gate, or the self-test fails.
+evidence gate. Both the gate and its `--self-test` honor `--evidence` or
+`SHADOWPASS_EVIDENCE_DIR` (default `experiments/evidence`); `run-all.sh` passes
+its selected directory to both. The self-test proves the redirect is really
+checked, and rejects a wrong cross-family order or a running Mihomo process.
+It exits non-zero if any script, the evidence gate, or the self-test fails.
 
 `run-all.sh` requires `host-nftables.log` to already exist in the selected
 evidence directory because `host-nftables.sh` is a separate read-only root
 capture. Run `./experiments/host-nftables.sh` first; if the file is missing,
 `run-all.sh` exits with an explicit error naming the missing path.
+
+`host-facts.log` records the actual result of `sudo -n true` and non-root
+`nft -a list ruleset`; their `rc=1` lines are accepted only in those two command
+blocks, so a root or passwordless-sudo host that records `rc=0` still passes the
+gate.
 
 `host-nftables.sh` is intentionally not part of `run-all.sh` because it needs
 the local sudo credential and reads the host ruleset:

@@ -212,8 +212,8 @@ none found
 rc=0
 
 ### pgrep -af [m]ihomo
-$ bash -c pgrep -af "[m]ihomo" || echo "no mihomo process"
-3474354 bash -c pgrep -af "[m]ihomo" || echo "no mihomo process"
+$ bash -c pgrep -af "[m]ihomo" || echo "none running"
+none running
 rc=0
 
 ### mihomo-party profiles

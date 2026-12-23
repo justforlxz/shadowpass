@@ -115,7 +115,7 @@ $ ip route get 10.20.x.1
 10.20.x.1 dev wlp1s0 src 10.20.x.y uid <uid>
 ```
 
-`table 52` 是 Tailscale 的 fake-IP / 分流表（实测 60 行），包含 `1.1.1.1`、`8.8.8.8`、Telegram 网段、`10.42.x.x/24`、`100.x.x.x/10` peer 地址、以及 **`198.18.0.0/16`、`198.19.0.0/16`**。这几个网段与 Smart Proxy 的默认排除范围直接相关。
+`table 52` 是 Tailscale 的 fake-IP / 分流表（实测 57 行，按 host-facts.log 中该命令输出计），包含 `1.1.1.1`、`8.8.8.8`、Telegram 网段、`10.42.x.x/24`、`100.x.x.x/10` peer 地址、以及 **`198.18.0.0/16`、`198.19.0.0/16`**。这几个网段与 Smart Proxy 的默认排除范围直接相关。
 
 **实际路径确认（规则名 vs 真实出接口）**：`ip rule`/`ip route get` 只能说明 FIB 预期，不能单独证明数据包真实走向。`experiments/routing-path-sim.sh` 在 rootless netns 中复刻本机的规则优先级（`5210/5230/5250` 的 `fwmark 0x80000/0xff0000`、`5270 lookup 52`、table 52 的 `1.1.1.1`/`198.18.0.0/16`/`198.19.0.0/16 -> ts0`、main 默认经 `wan0`），在每个 OUTPUT 目标上用 nft 计数器按 `daddr + oifname` 统计，实测结果：
 
@@ -350,12 +350,12 @@ connect with SO_MARK + src route: OK
 transparent listener accepted peer ('198.51.100.1', 52008) local ('198.51.100.7', 8080)
 ```
 
-即 TPROXY 风格的捕获在本机**可以工作**，但前置条件全部成立才成立：连接前就要设置 `SO_MARK`（或等价的前置策略规则）、local 路由必须配置可用 `src`、监听 socket 需要 `IP_TRANSPARENT`（CAP_NET_ADMIN）、并且要为每个被捕获的端口单独监听。这不是“不可用”，而是**代价和约束明显高于 REDIRECT**：需要额外的 `ip rule`、路由表、local 路由与特权 socket 选项，并且要维护“按端口监听”的映射。因此本阶段的选择依据是 REDIRECT 的约束更少，而不是声称 TPROXY 在本机无法实现。
+即 TPROXY 风格的捕获在本机**仅在应用于 connect 前自行设置 `SO_MARK`、配合 policy routing 并使用 `IP_TRANSPARENT` 监听时可以工作**，并且前置条件全部成立才成立：连接前就要设置 `SO_MARK`、local 路由必须配置可用 `src`、监听 socket 需要 `IP_TRANSPARENT`（CAP_NET_ADMIN）、并且要为每个被捕获的端口单独监听。这不是“不可用”，而是**代价和约束明显高于 REDIRECT**：需要额外的 `ip rule`、路由表、local 路由与特权 socket 选项，并且要维护“按端口监听”的映射。因此本阶段的选择依据是 REDIRECT 的约束更少，而不是声称 TPROXY 在本机无法实现。
 
 代价汇总：
 
 - 需要额外的 `ip rule`、路由表、local 路由（且必须配 `src`）以及 `IP_TRANSPARENT`（CAP_NET_ADMIN）监听；
-- 客户端必须在连接前就带 mark（或等价前置策略），否则仍走默认路由；
+- 客户端必须在 connect 前自行设置 `SO_MARK` 并配合 policy routing，否则仍走默认路由；
 - 必须为每个被捕获端口单独监听，不能像 REDIRECT 那样只改目标端口；
 - 与现有 Tailscale 的 `fwmark 0x80000/0xff0000` / `table 52` 规则存在冲突面；
 - 对 original destination 的获取没有带来收益（反而更复杂）。
@@ -414,14 +414,15 @@ conntrack 位于 `-200`，所以任何合法的 nat priority 都在 conntrack �
 2. 收集所有实际存在的 `family`（至少 `ip`、`ip6`、`inet`，有其它 family 也收集）且 `hook=output` 的链的 `(family, table, chain, type, prio)`；不能只看 `inet`。本机实测 `ip`/`ip6` 的 `mangle OUTPUT` 占用 `-150`，`filter OUTPUT` 占用 `0`；iptables-nft 的 `nat OUTPUT` 会以 `family=ip, prio=-100` 形式出现。
 3. 候选项必须同时满足：
    - `prio > -200`（nat chain 的下界）；
+   - `prio > -150`（必须晚于宿主 `ip/ip6 mangle OUTPUT` 的 `-150` connmark 链）；
    - `prio` 不等于任何现有 output 链的 `prio`（相同 priority 顺序未定义，不能依赖“我后创建/先创建”）；
    - 若配置或现场识别出必须在其之前执行的 Mihomo 链，则 `prio` 必须小于该链的 priority；如果无法识别或无法满足，启动失败而不是猜测。
-4. 在满足约束的可用区间内按固定候选序列选择第一个空闲值。本机当前没有 nat OUTPUT 链、没有 Mihomo 链，`-100`（标准 `dstnat`）空闲，位于 `-150` 与 `0` 之间，可作为首选候选；若 `-100` 被占用，则在 `(-200, 0)` 内寻找其它空闲值并重新核对第 3 条约束。
+4. 在满足约束的可用区间内按固定候选序列选择第一个空闲值。本机当前没有 nat OUTPUT 链、没有 Mihomo 链，`-100`（标准 `dstnat`）空闲，位于 `-150` 与 `0` 之间，可作为首选候选；若 `-100` 被占用，则在 `(-150, 0)` 内寻找其它空闲值并重新核对第 3 条约束（候选必须晚于 `-150`，因此 `-155` 之类不在候选范围）。
 5. 如果没有可用值，启动失败并输出已占用 priority 列表（family/table/chain/prio）和诊断；
 6. 安装后把实际使用的 priority 写入状态输出/日志；运行期间不修改已有链。
 7. 同时检查 legacy iptables（`iptables-legacy -t nat -S` 或等价方式）是否管理了 OUTPUT nat 规则；legacy 规则不在 `nft -j` 中，不能只凭 nft JSON 断定“空闲”。
 
-**不把 `-100`、`-155`、`-151` 或任何未验证值写死。** `-100` 只是本机当前空闲的标准 dstnat 候选；`-155` 只是 netns 实验用来证明“可以在空闲 priority 插入 chain”的示例。两者都必须在目标主机运行时重新确认。`-155` 早于宿主 `mangle OUTPUT (-150)`，会改变 Tailscale connmark 逻辑的执行顺序，不作为首选；`-100` 位于 `-150` 与 `0` 之间，是优先候选但不保证空闲。
+**不把 `-100`、`-155`、`-151` 或任何未验证值写死。** `-100` 只是本机当前空闲的标准 dstnat 候选；`-155` 只是 netns 实验用来证明“可以在空闲 priority 插入 chain”的示例。两者都必须在目标主机运行时重新确认。`-155` 早于宿主 `mangle OUTPUT (-150)`，会改变 Tailscale connmark 逻辑的执行顺序，且不满足上述 `prio > -150` 约束，不在候选中；`-100` 位于 `-150` 与 `0` 之间，是优先候选但不保证空闲。
 
 **残余风险**：Mihomo 可能在 Smart Proxy 启动后重载并插入相同 priority 的链。相同 priority 顺序未定义，无法在启动时完全消除。实现必须在启动时拒绝已知冲突，并在文档/状态中提示生产主机在 Mihomo 重载后重新检查；不能通过猜测避开未知的未来链。
 

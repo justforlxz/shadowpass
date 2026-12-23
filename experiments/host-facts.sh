@@ -36,7 +36,7 @@ record "$LOG" "nft -a list ruleset" nft -a list ruleset
 
 section "$LOG" "mihomo-presence"
 record "$LOG" "which mihomo/clash" bash -c 'command -v mihomo || command -v clash || echo "none found"'
-record "$LOG" "pgrep -af [m]ihomo" bash -c 'pgrep -af "[m]ihomo" || echo "no mihomo process"'
+record "$LOG" "pgrep -af [m]ihomo" bash -c 'pgrep -af "[m]ihomo" || echo "none running"'
 record "$LOG" "mihomo-party profiles" bash -c 'ls -la "$HOME/.config/mihomo-party/profiles" 2>&1 || echo "directory missing"'
 record "$LOG" "systemctl user mihomo" bash -c 'systemctl --user list-unit-files 2>/dev/null | grep -i -E "mihomo|clash" || echo "no user mihomo/clash unit"'
 record "$LOG" "system ip-rule.service" systemctl status ip-rule.service --no-pager 2>&1
