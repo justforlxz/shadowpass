@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Gate the phase-0 evidence.
+
+`run-all.sh` used to treat every experiment script as successful as long as the
+shell itself exited 0, even when a probe result was wrong. This checker requires
+the key observed results, not just the presence of a log file.
+
+The evidence directory is resolved from `--evidence`, then
+`SHADOWPASS_EVIDENCE_DIR`, then the repository's `experiments/evidence`. The
+`--self-test` mode proves that a redirected directory is really the one being
+read.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import socket
+import pwd
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+DEFAULT_EVIDENCE = Path(__file__).resolve().parent / "evidence"
+
+try:
+    CURRENT_USER = pwd.getpwuid(os.getuid()).pw_name
+except KeyError:
+    CURRENT_USER = ""
+CURRENT_UID = str(os.getuid())
+CURRENT_HOST = socket.gethostname()
+
+REQUIRED = {
+    "host-facts.log": [
+        r"### kernel",
+        r"Linux <host> .* x86_64",
+        r"nftables v",
+        r"### pgrep -af \[m\]ihomo",
+        r"no mihomo process",
+        r"### ip rule show",
+    ],
+    "host-nftables.log": [
+        r"chains=\d+ rules=\d+",
+        r"OUTPUT and PREROUTING base chains",
+        r"### ip rule show",
+        r"### ip route show table all",
+        r"### nft -a list ruleset",
+    ],
+    "nft-basics.log": [
+        r"### nat-output-chain-and-redirect",
+        r"priority=-100 rc=0",
+        r"priority=-200 rc=1",
+        r"priority=-201 rc=1",
+        r"TABLE .*inet.*sp2",
+        r"CHAIN .*inet.*sp2.*out",
+    ],
+    "priority-order.log": [
+        r"### smaller-priority-runs-earlier",
+        r"### equal-priority-order-is-not-guaranteed",
+        r"### cross-family-equal-priority",
+        r"creation_order=ip-first observed=",
+        r"creation_order=inet-first observed=",
+        r"### iptables-nft-nat-output-chain-is-visible-in-json",
+        r"family=ip table=nat name=OUTPUT type=nat prio=-100",
+        r"probe_add_rc=0",
+        r"probe_remove_rc=0",
+    ],
+    "batch-lifecycle.log": [
+        r"v1_rc=0",
+        r"v2bad_rc=1",
+        r"v2_rc=0",
+        r"delete_missing_rc=1",
+        r"replace1_rc=0",
+        r"replace2_rc=0",
+        r"cleanup_rc=0",
+        r"managed-by=shadowpass",
+    ],
+    "origdst.log": [
+        r"mode=v4-roundtrip .*accepted=5 ok=5 wrong=0 errors=0",
+        r"mode=v6-roundtrip .*accepted=5 ok=5 wrong=0 errors=0",
+        r"accepted=50 ok=50 wrong=0 errors=0",
+        r"requested=500 connected=500 errors=0 accepted=500 ok=500 wrong=0 opt_err=0",
+        r"mode=v4-single .*orig=ERROR.*No such file or directory",
+        r"mode=v6-single .*orig=ERROR.*No such file or directory",
+        r"size=8 ERR",
+        r"size=12 ERR",
+        r"size=16 OK",
+        r"size=28 OK",
+    ],
+    "tproxy-output-limit.log": [
+        r"nat_output_tproxy_rc=1",
+        r"filter_output_tproxy_rc=1",
+        r"prerouting_tproxy_rc=0",
+        r"tcp dport 8080 counter packets 0 bytes 0 tproxy",
+        r"Network is unreachable",
+        r"connect with SO_MARK \+ src route: OK",
+        r"transparent listener accepted peer .*local .*198\.51\.100\.7.*8080",
+    ],
+    "mark-exclusion.log": [
+        r"direct listener accepted",
+        r"marked client connected OK",
+        r"RESULT mode=v4-roundtrip .*ok=1",
+    ],
+    "routing-path-sim.log": [
+        r"--- replicated rules:",
+        r"5270:\s+from all lookup 52",
+        r"223\.5\.5\.5 via 192\.0\.2\.1 dev wan0",
+        r"1\.1\.1\.1 dev ts0 table 52",
+    ],
+    "v6only.log": [
+        r"before_bind_setsockopt=OK",
+        r"after_bind_setsockopt_value_1=ERR errno=22",
+        r"after_bind_setsockopt_value_0=ERR errno=22",
+    ],
+    "uid-exclusion.log": [
+        r"uid1000 client connected OK",
+        r"DIRECT accepted",
+        r"RESULT mode=v4-roundtrip .*ok=1",
+        r"meta skuid 1000 counter packets [1-9]",
+    ],
+}
+
+# Evidence must not carry concrete private addresses or user paths. The
+# sanitizer replaces these with x placeholders; this second check catches a
+# regression where a new log is added but not passed through the sanitizer.
+LEAK_PATTERNS = (
+    (r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?:/\d+)?\b", "concrete 10/8 address"),
+    (r"\b192\.168\.\d{1,3}\.\d{1,3}(?:/\d+)?\b", "concrete 192.168/16 address"),
+    (
+        r"\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(?:/\d+)?\b",
+        "concrete 172.16/12 address",
+    ),
+    (r"/home/(?!<user>)[A-Za-z0-9._@-]+", "unredacted home path"),
+    (r"\buid\s+\d+\b", "concrete UID"),
+    (r"/home/<user>@[A-Za-z0-9._-]+", "partially redacted home path"),
+    (r"--map-(?:users|groups)=\d+:\d+:\d+", "unsanitized uid/gid mapping"),
+)
+
+
+def resolve_evidence(argv: list[str] | None = None) -> tuple[Path, bool]:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--evidence",
+        help="evidence directory; overrides SHADOWPASS_EVIDENCE_DIR",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="prove that a redirected evidence directory is really checked",
+    )
+    args = parser.parse_args(argv)
+    selected = args.evidence or os.environ.get("SHADOWPASS_EVIDENCE_DIR") or str(DEFAULT_EVIDENCE)
+    return Path(selected).expanduser(), args.self_test
+
+
+def check_file(evidence: Path, name: str, patterns: list[str]) -> list[str]:
+    path = evidence / name
+    if not path.exists():
+        return [f"{name}: missing"]
+    text = path.read_text(encoding="utf-8", errors="replace")
+    failures = []
+    for pattern in patterns:
+        if not re.search(pattern, text, re.MULTILINE):
+            failures.append(f"{name}: missing pattern {pattern!r}")
+    return failures
+
+
+def check_routing_counters(evidence: Path) -> list[str]:
+    path = evidence / "routing-path-sim.log"
+    if not path.exists():
+        return ["routing-path-sim.log: missing"]
+    text = path.read_text(encoding="utf-8", errors="replace")
+    m = re.search(
+        r"RESULT 1\.1\.1\.1_ts0_packets=(\d+) 1\.1\.1\.1_wan0_packets=(\d+) "
+        r"223\.5\.5\.5_wan0_packets=(\d+) 198\.18\.0\.1_ts0_packets=(\d+)",
+        text,
+    )
+    if not m:
+        return ["routing-path-sim.log: missing RESULT counter line"]
+    ts_111, wan_111, wan_223, ts_198 = (int(x) for x in m.groups())
+    failures = []
+    if ts_111 < 1:
+        failures.append(f"routing-path-sim.log: 1.1.1.1 did not use ts0 (packets={ts_111})")
+    if wan_111 != 0:
+        failures.append(f"routing-path-sim.log: 1.1.1.1 unexpectedly used wan0 (packets={wan_111})")
+    if wan_223 < 1:
+        failures.append(f"routing-path-sim.log: 223.5.5.5 did not use wan0 (packets={wan_223})")
+    if ts_198 < 1:
+        failures.append(f"routing-path-sim.log: 198.18.0.1 did not use ts0 (packets={ts_198})")
+    return failures
+
+
+def check_privacy(evidence: Path) -> list[str]:
+    failures: list[str] = []
+    identity_patterns = []
+    if CURRENT_USER:
+        identity_patterns.append((rf"\b{re.escape(CURRENT_USER)}\b", "current username"))
+    if CURRENT_UID:
+        identity_patterns.append((rf"\b{re.escape(CURRENT_UID)}\b", "current UID"))
+    if CURRENT_HOST:
+        identity_patterns.append((rf"\b{re.escape(CURRENT_HOST)}\b", "current hostname"))
+    for path in sorted(evidence.glob("*.log")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for pattern, description in (*LEAK_PATTERNS, *identity_patterns):
+            for match in re.finditer(pattern, text, re.MULTILINE):
+                failures.append(
+                    f"{path.name}: leaks {description}: {match.group(0)!r}"
+                )
+    return failures
+
+
+def run_gate(evidence: Path) -> tuple[list[str], int]:
+    failures: list[str] = []
+    for name, patterns in REQUIRED.items():
+        found = check_file(evidence, name, patterns)
+        if found:
+            failures.extend(found)
+            print(f"FAIL {name}")
+        else:
+            print(f"PASS {name}")
+    routing_failures = check_routing_counters(evidence)
+    if routing_failures:
+        failures.extend(routing_failures)
+        print("FAIL routing-path-sim counters")
+    else:
+        print("PASS routing-path-sim counters")
+    privacy_failures = check_privacy(evidence)
+    if privacy_failures:
+        failures.extend(privacy_failures)
+        print("FAIL privacy scan")
+    else:
+        print("PASS privacy scan")
+    if failures:
+        print(f"\nEVIDENCE GATE FAILED: {len(failures)} problem(s)")
+        for item in failures:
+            print(" -", item)
+        return failures, 1
+    print(f"\nEVIDENCE GATE PASSED: {len(REQUIRED) + 2} checks")
+    return [], 0
+
+
+def self_test() -> int:
+    source = DEFAULT_EVIDENCE
+    if not source.is_dir():
+        print(f"SELF-TEST FAIL: default evidence directory missing: {source}")
+        return 1
+    cache = Path(
+        os.environ.get("SHADOWPASS_CACHE_DIR", str(Path.home() / ".cache" / "shadowpass"))
+    )
+    cache.mkdir(parents=True, exist_ok=True)
+    failures: list[str] = []
+    with tempfile.TemporaryDirectory(dir=cache, prefix="verify-evidence-selftest-") as tmp:
+        redirected = Path(tmp) / "evidence"
+        redirected.mkdir()
+        for log in source.glob("*.log"):
+            shutil.copy2(log, redirected / log.name)
+
+        script = str(Path(__file__).resolve())
+        env = os.environ.copy()
+        env["SHADOWPASS_EVIDENCE_DIR"] = str(redirected)
+
+        ok = subprocess.run(
+            [sys.executable, script], env=env, capture_output=True, text=True
+        )
+        if ok.returncode != 0:
+            failures.append("complete redirected directory did not pass")
+            failures.append(ok.stdout.strip())
+
+        (redirected / "v6only.log").unlink(missing_ok=True)
+        broken = subprocess.run(
+            [sys.executable, script], env=env, capture_output=True, text=True
+        )
+        if broken.returncode == 0 or "v6only.log: missing" not in broken.stdout:
+            failures.append("env override did not reject the broken redirected directory")
+
+        # An explicit --evidence must win over a valid env value.
+        env["SHADOWPASS_EVIDENCE_DIR"] = str(source)
+        arg_wins = subprocess.run(
+            [sys.executable, script, "--evidence", str(redirected)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if arg_wins.returncode == 0 or "v6only.log: missing" not in arg_wins.stdout:
+            failures.append("--evidence did not override SHADOWPASS_EVIDENCE_DIR")
+
+    if failures:
+        print("SELF-TEST FAILED")
+        for item in failures:
+            print(" -", item)
+        return 1
+    print("SELF-TEST PASSED: env and --evidence both redirect the gate")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    evidence, run_self_test = resolve_evidence(argv)
+    if run_self_test:
+        return self_test()
+    _, rc = run_gate(evidence)
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

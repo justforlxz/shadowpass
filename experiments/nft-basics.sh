@@ -81,4 +81,5 @@ for o in d[\"nftables\"]:
 "
 '
 
+sanitize_log "$LOG"
 echo "wrote $LOG"

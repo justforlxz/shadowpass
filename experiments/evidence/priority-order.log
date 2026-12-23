@@ -39,9 +39,40 @@ x
 rc=0
 
 
-===== probe-chain-insert-and-remove-one-batch =====
+===== cross-family-equal-priority =====
 
-### probe-chain-insert-and-remove-one-batch
+### cross-family-equal-priority
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/cross-family-priority.sh
+--- both chains use priority 5, in two different families
+creation_order=ip-first observed=inet t6 o,ip t4 o
+creation_order=inet-first observed=ip t4 o,inet t6 o
+--- JSON view (both are in one shared output ordering space):
+inet t6 o prio= 5
+ip t4 o prio= 5
+rc=0
+
+
+===== iptables-nft-nat-output-chain-is-visible-in-json =====
+
+### iptables-nft-nat-output-chain-is-visible-in-json
+$ unshare -Urn bash /home/<user>/.cache/shadowpass/iptables-nft-chain.sh
+iptables_nft_rc=0
+--- nft JSON view of the iptables-nft chain:
+family=ip table=nat name=OUTPUT type=nat prio=-100
+--- text view:
+# Warning: table ip nat is managed by iptables-nft, do not touch!
+table ip nat { # handle 1
+	chain OUTPUT { # handle 1
+		type nat hook output priority dstnat; policy accept;
+		tcp dport 8080 counter packets 0 bytes 0 redirect to :17890 # handle 2
+	}
+}
+rc=0
+
+
+===== probe-chain-insert-and-remove =====
+
+### probe-chain-insert-and-remove
 $ unshare -Urn bash /home/<user>/.cache/shadowpass/probe-chain.sh
 probe_add_rc=0
 {'family': 'inet', 'table': 'shadowpass_probe', 'name': 'p', 'handle': 1, 'type': 'filter', 'hook': 'output', 'prio': -155, 'policy': 'accept'}

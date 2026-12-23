@@ -6,10 +6,10 @@
 //       experiments/origdst-probe.rs
 //
 // Modes:
-//   v4-roundtrip <listen_ip:port> <dst_ip:port> <count> [--rst] [--mark HEX]
-//   v6-roundtrip <listen_ip:port> <dst_ip:port> <count> [--rst] [--mark HEX]
-//   v4-single <listen_ip:port> <dst_ip:port> [--mark HEX] [--sleep-before-orig S]
-//   v6-single <listen_ip:port> <dst_ip:port> [--mark HEX] [--sleep-before-orig S]
+//   v4-roundtrip <listen_ip:port> <dst_ip:port> <count> [--rst]
+//   v6-roundtrip <listen_ip:port> <dst_ip:port> <count> [--rst]
+//   v4-single <listen_ip:port> <dst_ip:port> [--sleep-before-orig S]
+//   v6-single <listen_ip:port> <dst_ip:port> [--sleep-before-orig S]
 //
 // No external crates: libc entry points are declared directly so the probe
 // builds offline with plain rustc.
@@ -27,7 +27,6 @@ const SOL_SOCKET: i32 = 1;
 const IPPROTO_IPV6: i32 = 41;
 const SO_ORIGINAL_DST: i32 = 80;
 const IP6T_SO_ORIGINAL_DST: i32 = 80;
-const SO_MARK: i32 = 36;
 const SO_LINGER: i32 = 13;
 
 #[repr(C)]
@@ -55,22 +54,6 @@ extern "C" {
 
 fn last_os_error() -> io::Error {
     io::Error::last_os_error()
-}
-
-fn set_mark(fd: i32, mark: u32) -> io::Result<()> {
-    let rc = unsafe {
-        setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_MARK,
-            (&mark as *const u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
-    if rc != 0 {
-        return Err(last_os_error());
-    }
-    Ok(())
 }
 
 fn set_rst_close(fd: i32) -> io::Result<()> {
@@ -156,25 +139,12 @@ fn get_orig_dst(fd: i32, v6: bool) -> io::Result<(String, u16)> {
     }
 }
 
-fn connect_to(
-    dst: SocketAddr,
-    count: usize,
-    rst: bool,
-    mark: Option<u32>,
-    hold: Duration,
-    v6: bool,
-) -> usize {
+fn connect_to(dst: SocketAddr, count: usize, rst: bool, hold: Duration) -> usize {
     let mut errors = 0usize;
     for _ in 0..count {
         match TcpStream::connect(dst) {
             Ok(stream) => {
                 let fd = stream.as_raw_fd();
-                if let Some(m) = mark {
-                    if let Err(e) = set_mark(fd, m) {
-                        eprintln!("set_mark failed: {e}");
-                        errors += 1;
-                    }
-                }
                 if rst {
                     if let Err(e) = set_rst_close(fd) {
                         eprintln!("set_rst_close failed: {e}");
@@ -194,14 +164,12 @@ fn connect_to(
             }
         }
     }
-    let _ = v6;
     errors
 }
 
-fn parse_common(args: &[String]) -> (Vec<String>, bool, Option<u32>, Option<u64>) {
+fn parse_common(args: &[String]) -> (Vec<String>, bool, Option<u64>) {
     let mut pos = Vec::new();
     let mut rst = false;
-    let mut mark = None;
     let mut sleep_s = None;
     let mut i = 0;
     while i < args.len() {
@@ -210,13 +178,18 @@ fn parse_common(args: &[String]) -> (Vec<String>, bool, Option<u32>, Option<u64>
                 rst = true;
                 i += 1;
             }
-            "--mark" => {
-                let v = u32::from_str_radix(&args[i + 1], 16).expect("hex mark");
-                mark = Some(v);
-                i += 2;
-            }
             "--sleep-before-orig" => {
-                sleep_s = Some(args[i + 1].parse::<u64>().expect("seconds"));
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("--sleep-before-orig requires a value");
+                    std::process::exit(2);
+                };
+                match raw.parse::<u64>() {
+                    Ok(v) => sleep_s = Some(v),
+                    Err(_) => {
+                        eprintln!("invalid --sleep-before-orig value: {raw}");
+                        std::process::exit(2);
+                    }
+                }
                 i += 2;
             }
             other => {
@@ -225,20 +198,44 @@ fn parse_common(args: &[String]) -> (Vec<String>, bool, Option<u32>, Option<u64>
             }
         }
     }
-    (pos, rst, mark, sleep_s)
+    (pos, rst, sleep_s)
+}
+
+fn positional_addr(raw: &str, label: &str) -> SocketAddr {
+    match raw.parse() {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!("invalid {label} address {raw}: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn positional_count(raw: &str) -> usize {
+    match raw.parse() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid count {raw}: {e}");
+            std::process::exit(2);
+        }
+    }
 }
 
 fn roundtrip(v6: bool, args: &[String]) -> ExitCode {
-    let (pos, rst, mark, _) = parse_common(args);
-    let listen: SocketAddr = pos[0].parse().expect("listen addr");
-    let dst: SocketAddr = pos[1].parse().expect("dst addr");
-    let count: usize = pos[2].parse().expect("count");
+    let (pos, rst, _) = parse_common(args);
+    if pos.len() < 3 {
+        eprintln!("usage: v4-roundtrip|v6-roundtrip <listen> <dst> <count> [--rst]");
+        return ExitCode::from(2);
+    }
+    let listen = positional_addr(&pos[0], "listen");
+    let dst = positional_addr(&pos[1], "dst");
+    let count = positional_count(&pos[2]);
 
     let listener = TcpListener::bind(listen).expect("bind listener");
     let local = listener.local_addr().unwrap();
     let expected = dst;
 
-    let client = thread::spawn(move || connect_to(dst, count, rst, mark, Duration::from_millis(5), v6));
+    let client = thread::spawn(move || connect_to(dst, count, rst, Duration::from_millis(5)));
 
     let mut accepted = 0usize;
     let mut ok = 0usize;
@@ -295,9 +292,13 @@ fn roundtrip(v6: bool, args: &[String]) -> ExitCode {
 }
 
 fn single(v6: bool, args: &[String]) -> ExitCode {
-    let (pos, _, mark, sleep_s) = parse_common(args);
-    let listen: SocketAddr = pos[0].parse().expect("listen addr");
-    let dst: SocketAddr = pos[1].parse().expect("dst addr");
+    let (pos, _, sleep_s) = parse_common(args);
+    if pos.len() < 2 {
+        eprintln!("usage: v4-single|v6-single <listen> <dst> [--sleep-before-orig S]");
+        return ExitCode::from(2);
+    }
+    let listen = positional_addr(&pos[0], "listen");
+    let dst = positional_addr(&pos[1], "dst");
     let listener = TcpListener::bind(listen).expect("bind listener");
     let sleep_s = sleep_s.unwrap_or(0);
     let hold = if sleep_s > 0 {
@@ -305,7 +306,7 @@ fn single(v6: bool, args: &[String]) -> ExitCode {
     } else {
         Duration::from_millis(5)
     };
-    let client = thread::spawn(move || connect_to(dst, 1, false, mark, hold, v6));
+    let client = thread::spawn(move || connect_to(dst, 1, false, hold));
     let (stream, _) = listener.accept().expect("accept");
     let local = stream.local_addr().unwrap();
     if sleep_s > 0 {

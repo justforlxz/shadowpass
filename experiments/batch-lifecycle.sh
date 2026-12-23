@@ -107,4 +107,5 @@ nft list ruleset
     printf 'rc=%d\n\n' "$?"
 } >> "$LOG"
 
+sanitize_log "$LOG"
 echo "wrote $LOG"

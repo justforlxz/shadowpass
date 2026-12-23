@@ -12,9 +12,10 @@
 
 1. **拦截点选“应用原始连接层”**：在本机 `OUTPUT` 的 `nat` hook 上用独立 `inet` table、独立 base chain 执行 `redirect to :PORT`。不选“Mihomo DIRECT 出站层”，因为无法在不依赖 Mihomo 内部实现的前提下可靠区分 Mihomo 的 DIRECT socket 与远端节点 socket。
 2. **original destination 在“本机 OUTPUT + nat REDIRECT + conntrack”场景下可用**：IPv4 `SO_ORIGINAL_DST`、IPv6 `IP6T_SO_ORIGINAL_DST` 在 accept 后立即读取均返回正确原始目标；500 并发、快速 RST 场景均未出现错误。**但必须 accept 后立即读取并缓存**：conntrack 条目过期后 `getsockopt` 返回 `ENOENT`。
-3. **priority 不硬编码**：nat chain 的 priority 必须大于 `-200`（conntrack 的位置）；数值越小越早执行；相同 priority 顺序未定义。启动时用 `nft -j` 读取运行时 ruleset，选一个未被占用且大于 `-200` 的 priority；无可用值就失败并给出诊断。
+3. **priority 不硬编码**：nat chain 的 priority 必须大于 `-200`（conntrack 的位置）；数值越小越早执行；相同 priority 顺序未定义，且 `ip`/`ip6`/`inet` 共享同一个 hook 排序空间。启动时用 `nft -j` 收集所有 family 的 output 链（并检查 legacy iptables），选一个未被占用、大于 `-200` 且早于所需 Mihomo 链的 priority；无可用值或无法确认约束就失败并给出诊断。
 4. **只管理自己的 `inet` table**：table 创建时写 ownership comment；重载用 `delete table + add table/chain/rule` 的单次 `nft -f` batch 原子替换；停止只删自己的 table；禁止 `nft flush ruleset`。
 5. **未在真实 Mihomo 上实测**：本机没有安装/运行 Mihomo，无法记录其版本、配置和 base chain。Mihomo 相关结论仅为文档依据 + 生产主机待核实项。
+6. **实际路径只在复刻 netns 中用计数器确认**：`routing-path-sim.log` 确认 `1.1.1.1`/`198.18.0.1` 实际走 `ts0`、`223.5.5.5` 实际走 `wan0`；宿主侧只有只读采集，没有发包/计数器验证（列为生产核实项）。
 
 ## 1. 环境与版本
 
@@ -41,7 +42,8 @@ netlink: Error: cache initialization failed: Operation not permitted
 rc=1
 ```
 
-因此**宿主的完整 nftables ruleset 在本阶段无法读取**，这是阶段 0 的一个已知缺口；生产部署必须以 root 重新采集（见 §9）。
+- **补充采集（2026-12-23）**：owner 提供了本机 sudo 凭据；`experiments/host-nftables.sh` 只在显式运行时读取本机凭据，经 stdin 传给 `sudo -S`，仅执行只读命令，密码不打印、不写证据、不入库。宿主 `nft -a list ruleset`、`nft -j list ruleset`、`ip rule`、`ip -6 rule`、`ip route show table all` 已补采，见 `experiments/evidence/host-nftables.log`；**本机宿主 nftables 缺口已关闭**。
+- 这仍不代表生产主机：本机没有 Mihomo，生产主机必须在现场以 root 重新采集（见 §7.4、§9）。
 
 - `unshare -Urn` 在本机可用（rc=0）。所有会修改网络状态的实验（nftables、veth、路由、`ip rule`）都在**新的 rootless user+network namespace** 中执行，退出即销毁；没有修改宿主路由、`ip rule`、nftables、DNS 或 Mihomo 配置。
 - 内核已加载 `nft_tproxy`、`nf_tproxy_v4/v6`、`nft_redir`、`nft_chain_nat`、`nf_nat`、`nf_conntrack`、`nf_defrag_ipv4/6`、`nft_compat`、`nf_tables` 等模块（`host-facts.log` 的 `kernel-modules` 段）。
@@ -82,12 +84,12 @@ IPv6 规则没有 `2500: ... to 10.x/16 lookup main` 这组规则，其余规则
 
 ```text
 $ ip route show
-default via 10.20.x.x dev wlp1s0 proto dhcp src 10.20.x.x metric 600
-10.20.x.x/23 dev wlp1s0 proto kernel scope link src 10.20.x.x metric 600
+default via 10.20.x.1 dev wlp1s0 proto dhcp src 10.20.x.y metric 600
+10.20.x.x/23 dev wlp1s0 proto kernel scope link src 10.20.x.y metric 600
 
 $ ip -6 route show
-240e:x dev wlp1s0 proto kernel metric 600 pref medium
-240e:x/112 dev wlp1s0 proto ra metric 600 pref medium
+240e:668:120a::x dev wlp1s0 proto kernel metric 600 pref medium
+240e:668:120a::/112 dev wlp1s0 proto ra metric 600 pref medium
 fd7a:115c:a1e0::x dev tailscale0 proto kernel metric 256 pref medium
 fe80::/64 dev tailscale0 proto kernel metric 256 pref medium
 fe80::/64 dev wlp1s0 proto kernel metric 1024 pref medium
@@ -98,7 +100,7 @@ default via fe80::x dev wlp1s0 proto ra metric 600 pref medium
 
 ```text
 $ ip route get 223.5.5.5
-223.5.5.5 via 10.20.x.x dev wlp1s0 src 10.20.x.x uid <uid>
+223.5.5.5 via 10.20.x.1 dev wlp1s0 src 10.20.x.y uid <uid>
 
 $ ip route get 1.1.1.1
 1.1.1.1 dev tailscale0 table 52 src 100.x.x.x uid <uid>
@@ -109,11 +111,19 @@ $ ip route get 8.8.8.8
 $ ip route get 198.18.0.1
 198.18.0.1 dev tailscale0 table 52 src 100.x.x.x uid <uid>
 
-$ ip route get 10.20.x.x
-10.20.x.x dev wlp1s0 src 10.20.x.x uid <uid>
+$ ip route get 10.20.x.1
+10.20.x.1 dev wlp1s0 src 10.20.x.y uid <uid>
 ```
 
-`table 52` 是 Tailscale 的 fake-IP / 分流表（约 57 行），包含 `1.1.1.1`、`8.8.8.8`、Telegram 网段、`10.42.x.x/24`、`100.x.x.x/10` peer 地址、以及 **`198.18.0.0/16`、`198.19.0.0/16`**。这几个网段与 Smart Proxy 的默认排除范围直接相关。
+`table 52` 是 Tailscale 的 fake-IP / 分流表（实测 60 行），包含 `1.1.1.1`、`8.8.8.8`、Telegram 网段、`10.42.x.x/24`、`100.x.x.x/10` peer 地址、以及 **`198.18.0.0/16`、`198.19.0.0/16`**。这几个网段与 Smart Proxy 的默认排除范围直接相关。
+
+**实际路径确认（规则名 vs 真实出接口）**：`ip rule`/`ip route get` 只能说明 FIB 预期，不能单独证明数据包真实走向。`experiments/routing-path-sim.sh` 在 rootless netns 中复刻本机的规则优先级（`5210/5230/5250` 的 `fwmark 0x80000/0xff0000`、`5270 lookup 52`、table 52 的 `1.1.1.1`/`198.18.0.0/16`/`198.19.0.0/16 -> ts0`、main 默认经 `wan0`），在每个 OUTPUT 目标上用 nft 计数器按 `daddr + oifname` 统计，实测结果：
+
+```text
+RESULT 1.1.1.1_ts0_packets=1 1.1.1.1_wan0_packets=0 223.5.5.5_wan0_packets=1 198.18.0.1_ts0_packets=1
+```
+
+即 `1.1.1.1` 与 `198.18.0.1` 实际从 `ts0` 发出，`223.5.5.5` 实际从 `wan0` 发出，与 `ip route get` 的预期一致。**未验证项**：上述确认是在复刻规则的 rootless netns 中完成，不是在本机宿主真实网卡上发包；宿主侧只有只读采集，不能在宿主安装计数器/发送探测包。该实际路径验证列入 §7.4 生产主机核实清单与 §9 未解决项，不能视为已在宿主闭环。
 
 ### 2.3 nftables 能力（rootless netns）
 
@@ -160,6 +170,26 @@ table inet sp {
 - 也**没有**为了本阶段在 podman/独立 netns 中临时启动 Mihomo（按任务约定，不把未做的实验写成已验证）。
 
 Owner 的裁决是：本项目只依赖标准 nftables 能力 + 一个 HTTP CONNECT 上游；Mihomo 只是生产环境的一种上游实现，不作为硬依赖。Mihomo 相关的部署前提见 §7，全部标注为“文档依据 + 待生产主机现场核实”。
+
+### 2.5 宿主 nftables（root 只读补采）
+
+`host-nftables.log` 的 `nft -a list ruleset` 与 `nft -j list ruleset` 解析结果：
+
+- 宿主只有 `ip`/`ip6` 两个 family 的 `filter`、`nat`、`mangle` table，全部由 iptables-nft 管理；没有 `inet` table（因此新建独立 `inet shadowpass` 不会与现有 table 同名）。
+- 现有 base chain：
+  - `ip filter`：`INPUT`/`OUTPUT`/`FORWARD`，`type filter`，priority `0`；
+  - `ip6 filter`：同上；
+  - `ip nat`：仅 `POSTROUTING`，`type nat hook postrouting priority 100`；
+  - `ip6 nat`：同上；
+  - `ip mangle`：`PREROUTING`（`type filter hook prerouting priority -150`）与 `OUTPUT`（`type route hook output priority -150`）；
+  - `ip6 mangle`：同上。
+- **没有任何 nat OUTPUT 或 nat PREROUTING base chain**；也没有 Mihomo/Clash 相关链。
+- Tailscale 链：`ts-input`、`ts-forward`、`ts-postrouting`；UOS DNS 链：`INPUT_UDCP`、`OUTPUT_UDCP`（非 base chain，分别被 filter INPUT/OUTPUT jump）。
+- 现有 **output hook 的已占用 priority**：`-150`（ip/ip6 mangle OUTPUT，type route）和 `0`（ip/ip6 filter OUTPUT，type filter）；当前 `-100` 没有被任何 output 链占用。
+- `ip rule` 与 §2.1 相同；`ip route show table all` 包含 table 52 和 local table，`table 220` 仍不存在。
+- `nft` 输出带 `iptables-nft` 警告：`table ip filter is managed by iptables-nft, do not touch!` 等；还有 `Warning: XT target MASQUERADE not found`。这是 nft 兼容层对 iptables-nft 管理的 MASQUERADE 规则的展示告警，采样时原样保留，不做任何修改。Smart Proxy 不应修改这些 table。
+
+**优先级影响**：现有 `ip/ip6 mangle OUTPUT` 位于 `-150`，负责把 socket mark 复制到 connmark（Tailscale policy routing 的一部分）。如果 Smart Proxy 的 nat OUTPUT 链选在 `-150` 之前（例如 `-155`），REDIRECT 会先于这段 mangle 逻辑执行；选在 `-150` 之后、`0` 之前（例如标准 `dstnat` 的 `-100`）则保持原有 mangle 顺序。最终选择仍必须由运行时探测确认，不能假设 `-100` 一定空闲。
 
 ## 3. 两个候选拦截点
 
@@ -296,7 +326,7 @@ prerouting ... counter packets 0 bytes 0 tproxy to :17890
 
 即：mark 规则命中了 1 个包，但 prerouting 的 TPROXY 计数器仍为 0，连接超时；本机生成的流量没有被该组合捕获。
 
-3. 直接在 socket 上设置 `SO_MARK=0x1`：
+3. socket 上设置 `SO_MARK=0x1`，但 local 路由**没有配置源地址**：
 
 ```text
 $ ip route get 198.51.100.7 mark 1
@@ -306,14 +336,31 @@ $ connect(...)
 connect ERROR OSError(101, 'Network is unreachable')
 ```
 
-路由查找与 socket connect 的行为不一致，进一步说明该方案不可作为稳定拦截路径。
+`ip route get` 只给出 FIB 查找结果，不代表 `connect()` 一定可用。这条对照的构造缺陷是 local 路由缺少可用的源地址配置，因此 `connect` 在选源阶段直接 `ENETUNREACH`；**不能**用它证明“mark + policy routing 机制本身不可用”。
+
+4. 干净对照（补齐源地址 + 透明监听）：
+
+```text
+$ ip rule: 32765: from all fwmark 0x1 lookup 100
+$ ip route add local 198.51.100.0/24 dev lo table 100 src 198.51.100.1
+$ 监听: socket(AF_INET) + setsockopt(IP_TRANSPARENT=19) + bind(0.0.0.0:8080)
+$ 客户端: SO_MARK=0x1 + connect(198.51.100.7:8080)
+
+connect with SO_MARK + src route: OK
+transparent listener accepted peer ('198.51.100.1', 52008) local ('198.51.100.7', 8080)
+```
+
+即 TPROXY 风格的捕获在本机**可以工作**，但前置条件全部成立才成立：连接前就要设置 `SO_MARK`（或等价的前置策略规则）、local 路由必须配置可用 `src`、监听 socket 需要 `IP_TRANSPARENT`（CAP_NET_ADMIN）、并且要为每个被捕获的端口单独监听。这不是“不可用”，而是**代价和约束明显高于 REDIRECT**：需要额外的 `ip rule`、路由表、local 路由与特权 socket 选项，并且要维护“按端口监听”的映射。因此本阶段的选择依据是 REDIRECT 的约束更少，而不是声称 TPROXY 在本机无法实现。
 
 代价汇总：
 
-- 需要额外的 `ip rule`、路由表、local 路由，甚至 `IP_TRANSPARENT` 权限；
+- 需要额外的 `ip rule`、路由表、local 路由（且必须配 `src`）以及 `IP_TRANSPARENT`（CAP_NET_ADMIN）监听；
+- 客户端必须在连接前就带 mark（或等价前置策略），否则仍走默认路由；
+- 必须为每个被捕获端口单独监听，不能像 REDIRECT 那样只改目标端口；
 - 与现有 Tailscale 的 `fwmark 0x80000/0xff0000` / `table 52` 规则存在冲突面；
-- 仍不能在 OUTPUT 上可靠捕获本机生成的 TCP；
 - 对 original destination 的获取没有带来收益（反而更复杂）。
+
+REDIRECT 只需要一条 nat OUTPUT 规则 + 一个固定监听端口，不需要新 `ip rule`/路由表/特权 socket 选项，因此是当前约束下的更优选择。
 
 **结论：不采用 TPROXY/mark/policy-routing。采用 OUTPUT nat REDIRECT + accept 时立即读取 original dst。**
 
@@ -339,26 +386,42 @@ conntrack 位于 `-200`，所以任何合法的 nat priority 都在 conntrack �
 
 2. **数值越小越早执行**：链 `b=-50`、`c=0`、`a=10` 的 trace 顺序是 `b -> c -> a`。
 
-3. **相同 priority 顺序未定义**：两个链 `x`、`y` 都是 priority 5，实测执行为 `y -> x`（y 后创建）。这个顺序不能依赖，nftables 文档也明确相同 priority 的顺序未定义。
+3. **相同 priority 顺序未定义，且跨 family 也一样**：同一 family 内两个链 `x`、`y` 都是 priority 5，实测执行为 `y -> x`（后创建先执行）；`ip` family 的 `t4` 与 `inet` family 的 `t6` 同为 priority 5 时，两种创建顺序都观察到“后创建先执行”，且二者出现在同一个 trace 序列里。说明 **`ip`/`ip6`/`inet` 不是各自独立排序，而是共享同一个 hook 排序空间**；相同 priority 的相对顺序不可依赖。
 
-4. `nft -j list ruleset` 能读到每条链的数值 `prio`，可用于启动时探测：
+   ```text
+   --- cross-family-equal-priority
+   creation_order=ip-first observed=inet t6 o,ip t4 o
+   creation_order=inet-first observed=ip t4 o,inet t6 o
+   --- JSON view:
+   inet t6 o prio= 5
+   ip t4 o prio= 5
+   ```
+
+4. **iptables-nft 的 nat OUTPUT 会出现在 `nft -j` 里**：在 netns 中执行 `iptables-nft -t nat -A OUTPUT -p tcp --dport 8080 -j REDIRECT --to-ports 17890` 后，`nft -j` 能读到 `family=ip table=nat name=OUTPUT type=nat prio=-100`（文本视图带 `table ip nat is managed by iptables-nft` 警告）。所以只扫描 `family=inet` 会漏掉它；扫描必须覆盖所有实际存在的 family。**残余缺口**：legacy iptables（非 nf_tables 后端）规则不保证出现在 `nft -j`，生产主机必须另行检查 iptables 后端与 nat 规则。
+
+5. `nft -j list ruleset` 能读到每条链的数值 `prio`，可用于启动时探测：
 
 ```json
 {"family":"inet","table":"shadowpass","name":"output","type":"nat",
  "hook":"output","prio":-155,"policy":"accept"}
 ```
 
-5. 在干净 netns 中，priority `-155` 的 probe chain 可以在一个 batch 中插入/删除（`probe_add_rc=0`、`probe_remove_rc=0`）。
+6. 在干净 netns 中，priority `-155` 的 probe chain 可以插入/删除（`probe_add_rc=0`、`probe_remove_rc=0`）；注意实测脚本是两次 `nft -f`（一次 add、一次 delete），不是单 batch 完成。
 
 **选择算法（实现约束）**：
 
 1. 以 root 读取 `nft -j list ruleset`；
-2. 收集所有 `family=inet` 且 `hook=output` 的链的 `prio`（包括可能的 Mihomo 链）；
-3. 从一组候选值中选第一个“不在已占用集合中且大于 -200”的值；
-4. 如果没有可用值，启动失败并输出已占用 priority 列表和诊断；
-5. 安装后把实际使用的 priority 写入状态输出/日志；运行期间不修改已有链。
+2. 收集所有实际存在的 `family`（至少 `ip`、`ip6`、`inet`，有其它 family 也收集）且 `hook=output` 的链的 `(family, table, chain, type, prio)`；不能只看 `inet`。本机实测 `ip`/`ip6` 的 `mangle OUTPUT` 占用 `-150`，`filter OUTPUT` 占用 `0`；iptables-nft 的 `nat OUTPUT` 会以 `family=ip, prio=-100` 形式出现。
+3. 候选项必须同时满足：
+   - `prio > -200`（nat chain 的下界）；
+   - `prio` 不等于任何现有 output 链的 `prio`（相同 priority 顺序未定义，不能依赖“我后创建/先创建”）；
+   - 若配置或现场识别出必须在其之前执行的 Mihomo 链，则 `prio` 必须小于该链的 priority；如果无法识别或无法满足，启动失败而不是猜测。
+4. 在满足约束的可用区间内按固定候选序列选择第一个空闲值。本机当前没有 nat OUTPUT 链、没有 Mihomo 链，`-100`（标准 `dstnat`）空闲，位于 `-150` 与 `0` 之间，可作为首选候选；若 `-100` 被占用，则在 `(-200, 0)` 内寻找其它空闲值并重新核对第 3 条约束。
+5. 如果没有可用值，启动失败并输出已占用 priority 列表（family/table/chain/prio）和诊断；
+6. 安装后把实际使用的 priority 写入状态输出/日志；运行期间不修改已有链。
+7. 同时检查 legacy iptables（`iptables-legacy -t nat -S` 或等价方式）是否管理了 OUTPUT nat 规则；legacy 规则不在 `nft -j` 中，不能只凭 nft JSON 断定“空闲”。
 
-**不把 `-155`、`-151` 或任何未验证值写死。** `-155` 只是本实验用来证明“可以在空闲 priority 插入 chain”的示例；它不是本项目的最终选择，因为本机没有 Mihomo，无法证明该值在真实生产 ruleset 中空闲。
+**不把 `-100`、`-155`、`-151` 或任何未验证值写死。** `-100` 只是本机当前空闲的标准 dstnat 候选；`-155` 只是 netns 实验用来证明“可以在空闲 priority 插入 chain”的示例。两者都必须在目标主机运行时重新确认。`-155` 早于宿主 `mangle OUTPUT (-150)`，会改变 Tailscale connmark 逻辑的执行顺序，不作为首选；`-100` 位于 `-150` 与 `0` 之间，是优先候选但不保证空闲。
 
 **残余风险**：Mihomo 可能在 Smart Proxy 启动后重载并插入相同 priority 的链。相同 priority 顺序未定义，无法在启动时完全消除。实现必须在启动时拒绝已知冲突，并在文档/状态中提示生产主机在 Mihomo 重载后重新检查；不能通过猜测避开未知的未来链。
 
@@ -444,7 +507,12 @@ Mihomo TUN 文档（<https://wiki.metacubex.one/en/config/inbound/tun/>）说明
 4. 是否与 Smart Proxy 选定的 priority 冲突；
 5. 专用 fallback listener 是否真的使用固定 `proxy` 出站；
 6. Smart Proxy 自身出站流量是否被 Mihomo TUN 再次接管（必要时用 Mihomo 的 `exclude-uid`/`include-uid` 或 Smart Proxy 的 mark 配合排除）；
-7. fallback listener 的 loopback 流量是否被 Smart Proxy 自己的 REDIRECT 捕获。
+7. fallback listener 的 loopback 流量是否被 Smart Proxy 自己的 REDIRECT 捕获；
+8. 在真实宿主上以计数器/发包确认实际路径（`ip rule`/`route` 预期 vs 真实出接口），至少确认 tailscale 网段与普通公网目标分别走 `tailscale0` 与主路由；
+9. 检查 iptables 后端（`iptables-nft` vs `iptables-legacy`）与 nat OUTPUT 现有规则；legacy 规则不会出现在 `nft -j`；
+10. 若生产方案考虑 TPROXY 变体，现场验证 `IP_TRANSPARENT`、local 路由 `src` 与 mark 规则是否可安装且不冲突；
+11. 若 Mihomo 启用 TUN + `route-address-set`/`route-exclude-address-set`（文档说明需要 nftables/auto-route/auto-redirect，且与 routing-mark 冲突），现场采集其实际生成的 nft 规则/集合及 priority。
+12. 记录 Mihomo 实际运行 UID；当捕获范围覆盖其代理节点端口（如 :443）时，现场用该 UID 验证 `meta skuid <Mihomo UID> counter return`（或等价精确排除）确实命中并阻止节点连接再次进入 Smart Proxy listener，且计数器随节点连接增长；若 Mihomo 由容器/动态用户运行，需在升级或重启后复查 UID。
 
 ## 8. 最终架构决策
 
@@ -474,10 +542,11 @@ Smart Proxy transparent listener
 实现约束：
 
 - 只管理自己的 `inet` table（建议 `shadowpass`），table/chain 带 ownership comment；
-- nat OUTPUT chain priority 运行时探测，大于 `-200`、不等于任何现有 output 链的 priority；无可用值则启动失败；
+- nat OUTPUT chain priority 运行时探测：扫描所有实际 family 的 output 链（`ip`/`ip6`/`inet` 等，共享同一排序空间），必须大于 `-200`、不等于任何现有 output priority、且满足“早于所需 Mihomo 链”的约束；同时检查 legacy iptables；无可用值或无法确认约束则启动失败；
 - accept 后立即读取并缓存 original dst；IPv4 16 字节、IPv6 28 字节；读取失败关闭连接；
 - guard：original dst 等于 listener 地址/端口、落在 loopback/排除网段时，不当成捕获目标；
 - Smart Proxy 的 DIRECT/HTTP CONNECT 出站 socket 设置 `SO_MARK=0x5350`，nft 规则首条 `meta mark 0x5350 return`；mark 不落入 Tailscale 的 `0x80000/0xff0000`；
+- **当捕获范围覆盖 Mihomo 代理节点端口（通常是 :443）时，整进程排除是必需项**：`meta skuid <Mihomo UID> counter return`（实验 `uid-exclusion.log` 已验证可排除指定 UID 且不误放行 root/未标记连接）；否则 Mihomo 连接远端节点的 socket 可能再次命中 REDIRECT 并回到 listener，形成递归。若采用等价方案（固定 mark、精确目标集合或端口/UID 组合），必须证明它同样能排除 Mihomo 的代理节点连接；不能只排除 DIRECT socket。该排除不用于区分 Mihomo 的 DIRECT 与代理节点 socket（那是候选 B 的前提，未采用）。
 - 默认不接管；只接管配置明确列出的 CIDR/端口；默认排除 loopback、链路本地、组播/广播、未指定地址、`198.18.0.0/15`、`100.x.x.x/10`、内网 CIDR；
 - 回退目标排除 loopback/listener；
 - 安装/重载使用单次 `nft -f` 原子 batch；停止只删除自己的 table；禁止 `nft flush ruleset`；
@@ -486,29 +555,39 @@ Smart Proxy transparent listener
 ## 9. 未解决风险与遗留问题
 
 1. **没有真实 Mihomo 实测**：本机无 Mihomo，无法验证其版本、TUN 配置、base chain、priority、mark、auto-redirect 行为；§7 全部是文档依据，生产主机必须现场核实。
-2. **宿主 nftables 无法读取（非 root）**：本阶段无法记录宿主现有链；生产部署必须以 root 采集并检查冲突。
+2. **宿主 nftables 已补采，但只代表本机**：本机已用 root 只读采集现有 ruleset/ip rule/routes（`host-nftables.log`），确认没有 nat OUTPUT/PREROUTING 链、没有 Mihomo/Clash 链；生产主机仍需现场采集，且本机没有 Mihomo，不能据此推断生产链集合。
 3. **conntrack 驱逐风险**：original dst 依赖 conntrack；条目过期后 `getsockopt` 返回 `ENOENT`。已用“accept 后立即读”规避，但极端压力/驱逐下仍可能失败；失败必须关闭连接，不能猜测。
 4. **相同 priority 顺序未定义**：Mihomo 可能在 Smart Proxy 启动后重载并插入相同 priority 的链；启动探测无法覆盖未来变化。需要在生产主机上把“Mihomo 重载后重新检查 priority”列入运维检查，或与 Mihomo 配置协同固定优先级（未验证）。
 5. **捕获范围与 Mihomo 分流的行为改变**：候选 A 会让被捕获流量绕开用户原有的 Mihomo 规则；必须默认不接管、显式配置范围，并在状态/日志中声明。
 6. **Tailscale 冲突**：`198.18.0.0/15` fake-IP、`100.x.x.x/10`、`fwmark 0x80000/0xff0000`、table 52 都可能与捕获范围/自排除冲突；默认排除已列出，但生产环境仍需逐项核对。
 7. **规则残留**：进程异常退出后 nftables 规则仍在；需要下次启动识别、停止时清理，并防止重复插入。
-8. **IPv6 双栈 listener**：std `TcpListener` 在 bind 后不能可靠设置 `IPV6_V6ONLY`（实验得到 `EINVAL`）；必须分别绑定 `127.0.0.1` 和 `[::1]`，或在 bind 前用 socket2 设置。
-9. **rootless netns 与宿主差异**：所有 nft/路由实验在 rootless netns 中完成，内核版本相同，但宿主已有 Tailscale 规则/路由会影响实际路径；生产必须在真实宿主上复测。
+8. **IPv6 双栈 listener**：`IPV6_V6ONLY` 在 bind 前设置成功，bind 后再 `setsockopt`（值 1 或 0）返回 `EINVAL`（errno 22）；见 `experiments/evidence/v6only.log`。因此必须分别绑定 `127.0.0.1` 和 `[::1]`，或在 bind 前用 socket2 设置 `IPV6_V6ONLY`（后者未在本阶段实测）。
+9. **rootless netns 与宿主差异**：nft/路由实验仍在 rootless netns 中完成；宿主现有规则/路由已补采，但没有在宿主上实际安装/验证 REDIRECT 链。生产必须在真实宿主上复测。
 10. **性能未测**：本阶段不包含性能测试；REDIRECT 的吞吐/延迟代价在阶段 1+ 评估。
+11. **priority 位置影响 Tailscale connmark 顺序**：宿主 `ip/ip6 mangle OUTPUT` 在 `-150`；若 Smart Proxy 选更早的 priority，会先于 connmark 复制执行。当前优先候选 `-100` 在 `-150` 之后、`0` 之前，但仍须现场验证。
+12. **宿主实际路径未实测**：`routing-path-sim.log` 只在复刻规则的 rootless netns 里用计数器确认了 `1.1.1.1`/`198.18.0.1 -> ts0`、`223.5.5.5 -> wan0`；宿主上只做了只读采集，没有发包/计数器验证，已列入 §7.4 生产核实清单。
+13. **legacy iptables 不可见风险**：`nft -j` 能看到 iptables-nft 管理的链（实测 `family=ip, name=OUTPUT, type=nat, prio=-100`），但看不到 legacy iptables 后端的 nat 规则；如果生产主机使用 legacy iptables，启动探测可能在不知情的情况下与现有 OUTPUT nat 规则冲突。必须在启动时检查后端与规则（未在本机生产环境验证）。
+14. **透明 listener 变体仅作对照**：`tproxy-output-limit.sh` 证明透明 listener 在补齐 `src`、`IP_TRANSPARENT` 与每端口监听后可以工作，但该变体没有在本阶段进一步评估吞吐、端口映射、特权需求与 Tailscale mark 协调。
 
 ## 10. 复现方式与证据索引
 
 ```bash
 cd <repo>
 ./experiments/run-all.sh
+./experiments/host-nftables.sh   # 单独运行；需要本机 sudo 凭据，只读补采
 ```
 
 - `host-facts.sh`：只读宿主信息；输出 `experiments/evidence/host-facts.log`
+- `host-nftables.sh`：以 root 只读补采宿主 nftables、`ip rule`、全部路由表；凭据只经 stdin 传给 `sudo -S`；输出 `experiments/evidence/host-nftables.log`
 - `nft-basics.sh`：netns 内的 nat/redirect、幂等性、comment、priority 边界；`nft-basics.log`
-- `priority-order.sh`：priority 顺序、相同 priority、probe chain；`priority-order.log`
+- `priority-order.sh`：priority 顺序、同 family/跨 family 相同 priority、iptables-nft 的 nat OUTPUT 在 `nft -j` 可见、probe chain 插入/删除；`priority-order.log`
 - `batch-lifecycle.sh`：原子 batch、ownership、重载/重复启动/异常退出；`batch-lifecycle.log`
 - `origdst.sh`：IPv4/IPv6 original dst、RST、conntrack 过期、缓冲区、500 并发；`origdst.log`
-- `tproxy-output-limit.sh`：OUTPUT TPROXY 不支持、mark/policy-routing 不捕获；`tproxy-output-limit.log`
+- `tproxy-output-limit.sh`：OUTPUT TPROXY 不支持、mark+policy-routing 未捕获本机流量、`SO_MARK` 对照构造缺陷、补齐 `src` 后的透明 listener 对照；`tproxy-output-limit.log`
 - `mark-exclusion.sh`：Smart Proxy mark 绕过 REDIRECT；`mark-exclusion.log`
+- `v6only.sh`：`IPV6_V6ONLY` 在 bind 前可设置、bind 后返回 `EINVAL`；`v6only.log`
+- `routing-path-sim.sh`：rootless netns 复刻宿主规则/table 52 并用 nft 计数器确认实际出接口；`routing-path-sim.log`
+- `uid-exclusion.sh`：`meta skuid <uid> return` 整进程排除；`uid-exclusion.log`
+- `sanitize-evidence.py` / `verify-evidence.py`：统一脱敏与证据门禁；门禁支持 `--evidence` / `SHADOWPASS_EVIDENCE_DIR` 指向任意证据目录，并对所有日志扫描内网地址、家目录与数字 UID；`run-all.sh` 在结束时自动执行门禁和 `--self-test` 重定向自检。
 
-所有会修改网络状态的脚本都在 `unshare -Urn` 内运行；退出后 netns 销毁，未触碰宿主规则。
+除 `host-nftables.sh`（只读采集）外，所有会修改网络状态的脚本都在 `unshare -Urn` 内运行；退出后 netns 销毁，未触碰宿主规则。

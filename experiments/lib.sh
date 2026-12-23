@@ -15,11 +15,6 @@ export SHADOWPASS_CACHE_DIR="$CACHE_DIR"
 export SHADOWPASS_EVIDENCE_DIR="$EVIDENCE_DIR"
 mkdir -p "$CACHE_DIR" "$EVIDENCE_DIR"
 
-# Run a bash snippet in a fresh rootless network namespace with loopback up.
-in_netns() {
-    unshare -Urn bash -c "ip link set lo up; $1"
-}
-
 # Record a command with its exit code and combined output into a log file.
 # Usage: record <logfile> <label> <command...>
 record() {
@@ -34,12 +29,17 @@ record() {
         printf '%s\n' "$out"
         printf 'rc=%d\n\n' "$rc"
     } >> "$logfile"
-    return 0
+    return "$rc"
 }
 
 section() {
     local logfile="$1" title="$2"
     printf '\n===== %s =====\n\n' "$title" >> "$logfile"
+}
+
+# Apply the repository-wide redaction policy to a generated evidence file.
+sanitize_log() {
+    python3 "$REPO_ROOT/experiments/sanitize-evidence.py" "$1" >/dev/null
 }
 
 build_probe() {

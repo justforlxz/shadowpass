@@ -1,0 +1,8 @@
+
+===== setsockopt-before-vs-after-bind =====
+
+$ unshare -Urn bash -c "ip link set lo up; python3 ..."
+before_bind_setsockopt=OK
+after_bind_setsockopt_value_1=ERR errno=22 Invalid argument
+after_bind_setsockopt_value_0=ERR errno=22 Invalid argument
+rc=0

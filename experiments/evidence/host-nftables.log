@@ -1,0 +1,331 @@
+# Host nftables and routing capture (read-only, sudo)
+
+Captured by `experiments/host-nftables.sh` on <host>.
+This file is generated evidence; do not edit it by hand.
+
+- The script runs only read-only commands: `nft -a list ruleset`, `nft -j list ruleset`,
+  `ip rule show`, `ip -6 rule show`, `ip route show table all`.
+- The sudo password is read by python3 from a local owner credential file and piped to
+  `sudo -S` on stdin. It is never echoed, written to this file or committed.
+- Sanitization: this generator redacts concrete Tailscale CGNAT peers to `100.x.x.x` and
+  concrete Tailscale IPv6 addresses to `fd7a:115c:a1e0::x`; the common sanitizer then
+  x-forms RFC1918 IPv4 addresses (keeping the first two octets and CIDR suffix), host
+  names, home paths and UIDs before the file is committed.
+
+
+===== nftables (text) =====
+
+### nft -a list ruleset
+$ nft -a list ruleset
+table ip filter { # handle 1
+	chain INPUT_UDCP { # handle 3
+	}
+	chain OUTPUT_UDCP { # handle 4
+		ip protocol tcp ip daddr 10.10.x.x-10.10.x.x tcp dport 53 counter packets 0 bytes 0 accept # handle 13
+		ip protocol udp ip daddr 10.10.x.x-10.10.x.x udp dport 53 counter packets 0 bytes 0 accept # handle 14
+		ip protocol tcp ip daddr 10.30.x.x-10.30.x.x tcp dport 53 counter packets 0 bytes 0 accept # handle 15
+		ip protocol udp ip daddr 10.30.x.x-10.30.x.x udp dport 53 counter packets 0 bytes 0 accept # handle 16
+		ip protocol tcp ip daddr 10.20.x.x-10.20.x.x tcp dport 53 counter packets 68 bytes 3440 accept # handle 17
+		ip protocol udp ip daddr 10.20.x.x-10.20.x.x udp dport 53 counter packets 1614 bytes 107551 accept # handle 18
+		ip protocol tcp ip daddr 10.0.x.x-10.0.x.x tcp dport 53 counter packets 0 bytes 0 accept # handle 19
+		ip protocol udp ip daddr 10.0.x.x-10.0.x.x udp dport 53 counter packets 0 bytes 0 accept # handle 20
+		ip protocol tcp ip daddr 10.7.x.x-10.7.x.x tcp dport 53 counter packets 0 bytes 0 accept # handle 21
+		ip protocol udp ip daddr 10.7.x.x-10.7.x.x udp dport 53 counter packets 0 bytes 0 accept # handle 22
+		ip protocol tcp ip daddr 10.8.x.x-10.8.x.x tcp dport 53 counter packets 0 bytes 0 accept # handle 23
+		ip protocol udp ip daddr 10.8.x.x-10.8.x.x udp dport 53 counter packets 0 bytes 0 accept # handle 24
+		ip daddr 10.2.x.x ip protocol tcp tcp dport 53 counter packets 0 bytes 0 accept # handle 25
+		ip daddr 10.2.x.x ip protocol udp udp dport 53 counter packets 0 bytes 0 accept # handle 26
+		ip daddr 10.3.x.x ip protocol tcp tcp dport 53 counter packets 0 bytes 0 accept # handle 27
+		ip daddr 10.3.x.x ip protocol udp udp dport 53 counter packets 0 bytes 0 accept # handle 28
+		ip daddr 10.6.x.x ip protocol tcp tcp dport 53 counter packets 0 bytes 0 accept # handle 29
+		ip daddr 10.6.x.x ip protocol udp udp dport 53 counter packets 0 bytes 0 accept # handle 30
+		ip daddr 10.11.x.x ip protocol tcp tcp dport 53 counter packets 0 bytes 0 accept # handle 31
+		ip daddr 10.11.x.x ip protocol udp udp dport 53 counter packets 0 bytes 0 accept # handle 32
+		ip daddr 10.14.x.x ip protocol tcp tcp dport 53 counter packets 0 bytes 0 accept # handle 33
+		ip daddr 10.14.x.x ip protocol udp udp dport 53 counter packets 0 bytes 0 accept # handle 34
+		ip daddr 127.0.0.53 ip protocol tcp tcp dport 53 counter packets 0 bytes 0 accept # handle 35
+		ip daddr 127.0.0.53 ip protocol udp udp dport 53 counter packets 181160 bytes 13124674 accept # handle 36
+	}
+	chain INPUT { # handle 5
+		type filter hook input priority filter; policy accept;
+		counter packets 21326636 bytes 23257637194 jump ts-input # handle 40
+		tcp dport 22 counter packets 3876 bytes 203820 accept # handle 37
+		ip protocol icmp counter packets 38458 bytes 2751699 jump INPUT_UDCP # handle 8
+		ip protocol udp counter packets 2663624 bytes 1602174871 jump INPUT_UDCP # handle 7
+		ip protocol tcp counter packets 4559472 bytes 1114919338 jump INPUT_UDCP # handle 6
+	}
+	chain OUTPUT { # handle 9
+		type filter hook output priority filter; policy accept;
+		ip protocol icmp counter packets 7510 bytes 879245 jump OUTPUT_UDCP # handle 12
+		ip protocol udp counter packets 14834940 bytes 11158704410 jump OUTPUT_UDCP # handle 11
+		ip protocol tcp counter packets 10830141 bytes 7113477370 jump OUTPUT_UDCP # handle 10
+	}
+	chain ts-input { # handle 38
+		ip saddr 100.x.x.x iifname "lo" counter packets 0 bytes 0 accept # handle 49
+		iifname "tailscale0" counter packets 7207678 bytes 5590555675 accept # handle 43
+		udp dport 41641 counter packets 6850807 bytes 14947127964 accept # handle 48
+		ip saddr 100.x.x.x/23 iifname != "tailscale0" counter packets 0 bytes 0 return # handle 50
+		ip saddr 100.x.x.x/10 iifname != "tailscale0" counter packets 0 bytes 0 drop # handle 51
+	}
+	chain ts-forward { # handle 39
+		iifname "tailscale0" counter packets 5249642 bytes 8202998260 meta mark set mark and 0xff00ffff xor 0x40000 # handle 44
+		meta mark & 0x00ff0000 == 0x00040000 counter packets 5249642 bytes 8202998260 accept # handle 45
+		ip saddr 100.x.x.x/10 oifname "tailscale0" counter packets 0 bytes 0 drop # handle 46
+		oifname "tailscale0" counter packets 2535232 bytes 3863825818 accept # handle 47
+	}
+	chain FORWARD { # handle 41
+		type filter hook forward priority filter; policy accept;
+		counter packets 7784874 bytes 12066824078 jump ts-forward # handle 42
+	}
+}
+table ip nat { # handle 2
+	chain ts-postrouting { # handle 2
+		meta mark & 0x00ff0000 == 0x00040000 counter packets 4695 bytes 342495 masquerade # handle 5
+	}
+	chain POSTROUTING { # handle 3
+		type nat hook postrouting priority srcnat; policy accept;
+		counter packets 694442 bytes 54809203 jump ts-postrouting # handle 4
+	}
+}
+table ip6 filter { # handle 3
+	chain INPUT_UDCP { # handle 3
+	}
+	chain OUTPUT_UDCP { # handle 4
+	}
+	chain INPUT { # handle 5
+		type filter hook input priority filter; policy accept;
+		counter packets 2077540 bytes 1405588608 jump ts-input # handle 15
+		meta l4proto ipv6-icmp counter packets 8079 bytes 688068 jump INPUT_UDCP # handle 8
+		meta l4proto udp counter packets 1955463 bytes 1386745968 jump INPUT_UDCP # handle 7
+		meta l4proto tcp counter packets 35968 bytes 2163380 jump INPUT_UDCP # handle 6
+	}
+	chain OUTPUT { # handle 9
+		type filter hook output priority filter; policy accept;
+		meta l4proto ipv6-icmp counter packets 5419 bytes 416000 jump OUTPUT_UDCP # handle 12
+		meta l4proto udp counter packets 356202 bytes 136558141 jump OUTPUT_UDCP # handle 11
+		meta l4proto tcp counter packets 36332 bytes 2901260 jump OUTPUT_UDCP # handle 10
+	}
+	chain ts-input { # handle 13
+		ip6 saddr fd7a:115c:a1e0::x iifname "lo" counter packets 0 bytes 0 accept # handle 23
+		iifname "tailscale0" counter packets 78082 bytes 16022870 accept # handle 18
+		udp dport 41641 counter packets 0 bytes 0 accept # handle 22
+	}
+	chain ts-forward { # handle 14
+		iifname "tailscale0" counter packets 0 bytes 0 meta mark set mark and 0xff00ffff xor 0x40000 # handle 19
+		meta mark & 0x00ff0000 == 0x00040000 counter packets 0 bytes 0 accept # handle 20
+		oifname "tailscale0" counter packets 0 bytes 0 accept # handle 21
+	}
+	chain FORWARD { # handle 16
+		type filter hook forward priority filter; policy accept;
+		counter packets 0 bytes 0 jump ts-forward # handle 17
+	}
+}
+table ip6 nat { # handle 4
+	chain ts-postrouting { # handle 2
+		meta mark & 0x00ff0000 == 0x00040000 counter packets 0 bytes 0 xt target "MASQUERADE" # handle 5
+	}
+	chain POSTROUTING { # handle 3
+		type nat hook postrouting priority srcnat; policy accept;
+		counter packets 216457 bytes 20623477 jump ts-postrouting # handle 4
+	}
+}
+table ip mangle { # handle 5
+	chain PREROUTING { # handle 1
+		type filter hook prerouting priority mangle; policy accept;
+		ct state related,established ct mark and 0xff0000 != 0x0 counter packets 5650818 bytes 14723193577 meta mark set ct mark and 0xff0000 # handle 2
+	}
+	chain OUTPUT { # handle 3
+		type route hook output priority mangle; policy accept;
+		ct state new meta mark & 0x00ff0000 != 0x00000000 counter packets 183699 bytes 20783288 ct mark set mark and 0xff0000 # handle 4
+	}
+}
+table ip6 mangle { # handle 6
+	chain PREROUTING { # handle 1
+		type filter hook prerouting priority mangle; policy accept;
+		ct state related,established ct mark and 0xff0000 != 0x0 counter packets 1380 bytes 111364 meta mark set ct mark and 0xff0000 # handle 2
+	}
+	chain OUTPUT { # handle 3
+		type route hook output priority mangle; policy accept;
+		ct state new meta mark & 0x00ff0000 != 0x00000000 counter packets 97708 bytes 11901036 ct mark set mark and 0xff0000 # handle 4
+	}
+}
+# stderr:
+# Warning: table ip filter is managed by iptables-nft, do not touch!
+# Warning: table ip nat is managed by iptables-nft, do not touch!
+# Warning: table ip6 filter is managed by iptables-nft, do not touch!
+# Warning: table ip6 nat is managed by iptables-nft, do not touch!
+# Warning: XT target MASQUERADE not found
+# Warning: table ip mangle is managed by iptables-nft, do not touch!
+# Warning: table ip6 mangle is managed by iptables-nft, do not touch!
+rc=0
+
+
+===== nftables (JSON metadata) =====
+
+### nft -j list ruleset (parsed summary)
+$ nft -j list ruleset
+tables:
+  family=ip name=filter handle=1
+  family=ip name=nat handle=2
+  family=ip6 name=filter handle=3
+  family=ip6 name=nat handle=4
+  family=ip name=mangle handle=5
+  family=ip6 name=mangle handle=6
+
+chains=22 rules=64
+
+chain metadata:
+  family=ip table=filter name=INPUT_UDCP type=- hook=- prio=- policy=- comment=-
+  family=ip table=filter name=OUTPUT_UDCP type=- hook=- prio=- policy=- comment=-
+  family=ip table=filter name=INPUT type=filter hook=input prio=0 policy=accept comment=-
+  family=ip table=filter name=OUTPUT type=filter hook=output prio=0 policy=accept comment=-
+  family=ip table=filter name=ts-input type=- hook=- prio=- policy=- comment=-
+  family=ip table=filter name=ts-forward type=- hook=- prio=- policy=- comment=-
+  family=ip table=filter name=FORWARD type=filter hook=forward prio=0 policy=accept comment=-
+  family=ip table=nat name=ts-postrouting type=- hook=- prio=- policy=- comment=-
+  family=ip table=nat name=POSTROUTING type=nat hook=postrouting prio=100 policy=accept comment=-
+  family=ip6 table=filter name=INPUT_UDCP type=- hook=- prio=- policy=- comment=-
+  family=ip6 table=filter name=OUTPUT_UDCP type=- hook=- prio=- policy=- comment=-
+  family=ip6 table=filter name=INPUT type=filter hook=input prio=0 policy=accept comment=-
+  family=ip6 table=filter name=OUTPUT type=filter hook=output prio=0 policy=accept comment=-
+  family=ip6 table=filter name=ts-input type=- hook=- prio=- policy=- comment=-
+  family=ip6 table=filter name=ts-forward type=- hook=- prio=- policy=- comment=-
+  family=ip6 table=filter name=FORWARD type=filter hook=forward prio=0 policy=accept comment=-
+  family=ip6 table=nat name=ts-postrouting type=- hook=- prio=- policy=- comment=-
+  family=ip6 table=nat name=POSTROUTING type=nat hook=postrouting prio=100 policy=accept comment=-
+  family=ip table=mangle name=PREROUTING type=filter hook=prerouting prio=-150 policy=accept comment=-
+  family=ip table=mangle name=OUTPUT type=route hook=output prio=-150 policy=accept comment=-
+  family=ip6 table=mangle name=PREROUTING type=filter hook=prerouting prio=-150 policy=accept comment=-
+  family=ip6 table=mangle name=OUTPUT type=route hook=output prio=-150 policy=accept comment=-
+
+OUTPUT and PREROUTING base chains:
+  ip/filter OUTPUT: type=filter hook=output prio=0 policy=accept
+  ip6/filter OUTPUT: type=filter hook=output prio=0 policy=accept
+  ip/mangle PREROUTING: type=filter hook=prerouting prio=-150 policy=accept
+  ip/mangle OUTPUT: type=route hook=output prio=-150 policy=accept
+  ip6/mangle PREROUTING: type=filter hook=prerouting prio=-150 policy=accept
+  ip6/mangle OUTPUT: type=route hook=output prio=-150 policy=accept
+
+chain-name matches for mihomo/clash:
+  (none)
+rc=0
+
+
+===== ip rule =====
+
+### ip rule show
+$ ip rule show
+0:	from all lookup local
+220:	from all lookup 220
+2500:	from all to 10.0.x.x/16 lookup main
+2500:	from all to 10.10.x.x/16 lookup main
+2500:	from all to 10.20.x.x/16 lookup main
+2500:	from all to 10.30.x.x/16 lookup main
+5210:	from all fwmark 0x80000/0xff0000 lookup main
+5230:	from all fwmark 0x80000/0xff0000 lookup default
+5250:	from all fwmark 0x80000/0xff0000 unreachable
+5270:	from all lookup 52
+32766:	from all lookup main
+32767:	from all lookup default
+rc=0
+
+
+===== ip -6 rule =====
+
+### ip -6 rule show
+$ ip -6 rule show
+0:	from all lookup local
+220:	from all lookup 220
+5210:	from all fwmark 0x80000/0xff0000 lookup main
+5230:	from all fwmark 0x80000/0xff0000 lookup default
+5250:	from all fwmark 0x80000/0xff0000 unreachable
+5270:	from all lookup 52
+32766:	from all lookup main
+rc=0
+
+
+===== routes, all tables =====
+
+### ip route show table all
+$ ip route show table all
+1.1.1.1 dev tailscale0 table 52 
+1.12.12.12 dev tailscale0 table 52 
+8.8.4.4 dev tailscale0 table 52 
+8.8.8.8 dev tailscale0 table 52 
+9.9.9.11 dev tailscale0 table 52 
+10.42.x.x/24 dev tailscale0 table 52 
+37.252.249.233 dev tailscale0 table 52 
+45.11.104.186 dev tailscale0 table 52 
+91.105.192.0/23 dev tailscale0 table 52 
+91.108.4.0/22 dev tailscale0 table 52 
+91.108.8.0/22 dev tailscale0 table 52 
+91.108.12.0/22 dev tailscale0 table 52 
+91.108.16.0/22 dev tailscale0 table 52 
+91.108.20.0/22 dev tailscale0 table 52 
+91.108.56.0/22 dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+100.x.x.x dev tailscale0 table 52 
+101.101.101.101 dev tailscale0 table 52 
+120.53.53.53 dev tailscale0 table 52 
+149.154.160.0/20 dev tailscale0 table 52 
+185.76.151.0/24 dev tailscale0 table 52 
+192.168.x.x/24 dev tailscale0 table 52 
+198.18.0.0/16 dev tailscale0 table 52 
+198.19.0.0/16 dev tailscale0 table 52 
+208.67.222.2 dev tailscale0 table 52 
+208.67.222.222 dev tailscale0 table 52 
+default via 10.20.x.x dev wlp1s0 proto dhcp src 10.20.x.x metric 600 
+10.20.x.x/23 dev wlp1s0 proto kernel scope link src 10.20.x.x metric 600 
+local 10.20.x.x dev wlp1s0 table local proto kernel scope host src 10.20.x.x 
+broadcast 10.20.x.x dev wlp1s0 table local proto kernel scope link src 10.20.x.x 
+local 100.x.x.x dev tailscale0 table local proto kernel scope host src 100.x.x.x 
+local 127.0.0.0/8 dev lo table local proto kernel scope host src 127.0.0.1 
+local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 
+broadcast 127.255.255.255 dev lo table local proto kernel scope link src 127.0.0.1 
+fd7a:115c:a1e0::x dev tailscale0 table 52 metric 1024 pref medium
+fd7a:115c:a1e0::/48 dev tailscale0 table 52 metric 1024 pref medium
+240e:x dev wlp1s0 proto kernel metric 600 pref medium
+240e:x/112 dev wlp1s0 proto ra metric 600 pref medium
+fd7a:115c:a1e0::x dev tailscale0 proto kernel metric 256 pref medium
+fe80::/64 dev tailscale0 proto kernel metric 256 pref medium
+fe80::/64 dev wlp1s0 proto kernel metric 1024 pref medium
+default via fe80::x dev wlp1s0 proto ra metric 600 pref medium
+local ::1 dev lo table local proto kernel metric 0 pref medium
+local 240e:x dev wlp1s0 table local proto kernel metric 0 pref medium
+local fd7a:115c:a1e0::x dev tailscale0 table local proto kernel metric 0 pref medium
+local fe80::x dev tailscale0 table local proto kernel metric 0 pref medium
+local fe80::x dev wlp1s0 table local proto kernel metric 0 pref medium
+multicast ff00::/8 dev tailscale0 table local proto kernel metric 256 pref medium
+multicast ff00::/8 dev wlp1s0 table local proto kernel metric 256 pref medium
+rc=0

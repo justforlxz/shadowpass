@@ -207,4 +207,5 @@ print("first_errors=", errors[:3])
 PY
 '
 
+sanitize_log "$LOG"
 echo "wrote $LOG"

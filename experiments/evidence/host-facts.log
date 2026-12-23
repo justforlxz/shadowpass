@@ -98,8 +98,8 @@ Error: ipv4: FIB table does not exist.
 Dump terminated
 rc=2
 
-### ip route show table 52 (CGNAT peers redacted)
-$ bash -c ip route show table 52 | sed -E 's/100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+/100.x.x.x/g'
+### ip route show table 52
+$ ip route show table 52
 1.1.1.1 dev tailscale0 
 1.12.12.12 dev tailscale0 
 8.8.4.4 dev tailscale0 
@@ -183,7 +183,7 @@ $ ip route get 198.18.0.1
     cache 
 rc=0
 
-### route-get 10.20.x.x
+### route-get gateway
 $ ip route get 10.20.x.x
 10.20.x.x dev wlp1s0 src 10.20.x.x uid <uid> 
     cache 
@@ -211,9 +211,9 @@ $ bash -c command -v mihomo || command -v clash || echo "none found"
 none found
 rc=0
 
-### pgrep -af mihomo
-$ bash -c pgrep -af mihomo || echo "no mihomo process"
-3327608 bash -c pgrep -af mihomo || echo "no mihomo process"
+### pgrep -af [m]ihomo
+$ bash -c pgrep -af "[m]ihomo" || echo "no mihomo process"
+3440788 bash -c pgrep -af "[m]ihomo" || echo "no mihomo process"
 rc=0
 
 ### mihomo-party profiles
@@ -232,7 +232,7 @@ rc=0
 $ systemctl status ip-rule.service --no-pager
 ○ ip-rule.service - Add custom IP rule and iptables for Tailscale/Clash
      Loaded: loaded (/etc/systemd/system/ip-rule.service; enabled; preset: enabled)
-     Active: inactive (dead) since Mon 2026-12-21 14:38:33 CST; 1 day 21h ago
+     Active: inactive (dead) since Mon 2026-12-21 14:38:33 CST; 1 day 22h ago
    Main PID: 3446 (code=exited, status=0/SUCCESS)
         CPU: 24ms
 
@@ -244,6 +244,7 @@ rc=3
 
 ### lsmod nft/conntrack
 $ bash -c lsmod | grep -E '^(nft|nf_|xt_|x_tables)' || true
+xt_REDIRECT            16384  0
 nft_tproxy             12288  0
 nf_tproxy_ipv6         16384  1 nft_tproxy
 nf_tproxy_ipv4         16384  1 nft_tproxy
@@ -253,8 +254,8 @@ xt_conntrack           12288  4
 xt_MASQUERADE          16384  2
 xt_mark                12288  2
 nft_chain_nat          12288  2
-nf_nat                 61440  3 nft_redir,nft_chain_nat,xt_MASQUERADE
-nf_conntrack          200704  5 xt_conntrack,nf_nat,nft_redir,xt_connmark,xt_MASQUERADE
+nf_nat                 61440  4 nft_redir,nft_chain_nat,xt_MASQUERADE,xt_REDIRECT
+nf_conntrack          200704  6 xt_conntrack,nf_nat,nft_redir,xt_connmark,xt_MASQUERADE,xt_REDIRECT
 nf_defrag_ipv6         24576  2 nf_conntrack,nft_tproxy
 nf_defrag_ipv4         12288  2 nf_conntrack,nft_tproxy
 xt_tcpudp              16384  0
@@ -262,5 +263,5 @@ xt_multiport           16384  24
 xt_iprange             16384  12
 nft_compat             20480  50
 nf_tables             331776  285 nft_compat,nft_redir,nft_tproxy,nft_chain_nat
-x_tables               49152  9 xt_conntrack,nft_compat,xt_multiport,xt_tcpudp,xt_connmark,xt_iprange,ip_tables,xt_MASQUERADE,xt_mark
+x_tables               49152  10 xt_conntrack,nft_compat,xt_multiport,xt_tcpudp,xt_connmark,xt_iprange,ip_tables,xt_MASQUERADE,xt_REDIRECT,xt_mark
 rc=0

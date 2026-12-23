@@ -97,4 +97,60 @@ PY
     printf 'rc=%d\n\n' "$?"
 } >> "$LOG"
 
+
+section "$LOG" "local-route-with-src-and-transparent-listener"
+{
+    printf '$ unshare -Urn bash -c ...\n'
+    unshare -Urn bash -c '
+ip link set lo up
+ip link add v0 type veth peer name v1
+ip link set v0 up
+ip link set v1 up
+ip addr add 198.51.100.1/24 dev v0
+
+# Same local route, but this time with a usable source address.
+ip rule add fwmark 0x1 lookup 100
+ip route add local 198.51.100.0/24 dev lo table 100 src 198.51.100.1
+
+python3 - <<"PY" &
+import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_IP, 19, 1)  # IP_TRANSPARENT
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", 8080))
+s.listen(8)
+s.settimeout(5)
+try:
+    c, peer = s.accept()
+    print("transparent listener accepted peer", peer, "local", c.getsockname(), flush=True)
+    c.close()
+except Exception as e:
+    print("transparent listener error", repr(e), flush=True)
+s.close()
+PY
+listener_pid=$!
+sleep 0.3
+
+python3 - <<"PY"
+import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x1)
+s.settimeout(2)
+try:
+    s.connect(("198.51.100.7", 8080))
+    print("connect with SO_MARK + src route: OK")
+except Exception as e:
+    print("connect with SO_MARK + src route: ERROR", repr(e))
+s.close()
+PY
+sleep 0.3
+kill "$listener_pid" 2>/dev/null
+wait "$listener_pid" 2>/dev/null || true
+echo "--- ip rule:"
+ip rule show
+' 2>&1
+    printf 'rc=%d\n\n' "$?"
+} >> "$LOG"
+
+sanitize_log "$LOG"
 echo "wrote $LOG"
