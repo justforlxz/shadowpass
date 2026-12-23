@@ -1,0 +1,1332 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ipnet::IpNet;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::cache::FailureKind;
+use crate::config::Config;
+use crate::observability::{redact_sni, redact_target, sanitize_token};
+use crate::relay::{relay_bidirectional, RelayDirection, RelayError};
+use crate::runtime::{ActiveConnectionGuard, SharedState};
+use crate::tls::{parse_client_hello, ClientHelloInfo, ParseOutcome};
+use crate::upstream::{connect_direct, connect_via_http_proxy, ConnectError, UpstreamError};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    Accepted,
+    ResolveOriginalDestination,
+    BypassCheck,
+    DirectConnecting,
+    ProtocolProbe,
+    TlsClientHelloBuffered,
+    DirectProbeWaiting,
+    DirectCommitted,
+    FallbackConnecting,
+    FallbackCommitted,
+    Relay,
+    Closed,
+    Failed,
+}
+
+impl SessionState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::ResolveOriginalDestination => "resolve_original_destination",
+            Self::BypassCheck => "bypass_check",
+            Self::DirectConnecting => "direct_connecting",
+            Self::ProtocolProbe => "protocol_probe",
+            Self::TlsClientHelloBuffered => "tls_client_hello_buffered",
+            Self::DirectProbeWaiting => "direct_probe_waiting",
+            Self::DirectCommitted => "direct_committed",
+            Self::FallbackConnecting => "fallback_connecting",
+            Self::FallbackCommitted => "fallback_committed",
+            Self::Relay => "relay",
+            Self::Closed => "closed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+pub const ALL_STATES: [SessionState; 13] = [
+    SessionState::Accepted,
+    SessionState::ResolveOriginalDestination,
+    SessionState::BypassCheck,
+    SessionState::DirectConnecting,
+    SessionState::ProtocolProbe,
+    SessionState::TlsClientHelloBuffered,
+    SessionState::DirectProbeWaiting,
+    SessionState::DirectCommitted,
+    SessionState::FallbackConnecting,
+    SessionState::FallbackCommitted,
+    SessionState::Relay,
+    SessionState::Closed,
+    SessionState::Failed,
+];
+
+pub fn is_legal_transition(from: SessionState, to: SessionState) -> bool {
+    use SessionState::*;
+    if from == Closed {
+        return false;
+    }
+    if to == Closed {
+        return true;
+    }
+    matches!(
+        (from, to),
+        (Accepted, ResolveOriginalDestination)
+            | (ResolveOriginalDestination, BypassCheck)
+            | (BypassCheck, DirectConnecting)
+            | (BypassCheck, FallbackConnecting)
+            | (DirectConnecting, ProtocolProbe)
+            | (DirectConnecting, FallbackConnecting)
+            | (DirectConnecting, Failed)
+            | (ProtocolProbe, TlsClientHelloBuffered)
+            | (ProtocolProbe, DirectCommitted)
+            | (ProtocolProbe, Failed)
+            | (TlsClientHelloBuffered, DirectProbeWaiting)
+            | (TlsClientHelloBuffered, Failed)
+            | (DirectProbeWaiting, DirectCommitted)
+            | (DirectProbeWaiting, FallbackConnecting)
+            | (DirectProbeWaiting, Failed)
+            | (DirectCommitted, Relay)
+            | (FallbackConnecting, FallbackCommitted)
+            | (FallbackConnecting, Failed)
+            | (FallbackCommitted, Relay)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IllegalTransition {
+    pub from: SessionState,
+    pub to: SessionState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeFailure {
+    Reset,
+    Eof,
+    Timeout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeDecision {
+    Fallback(FailureKind),
+    SuppressUnsafe,
+    SuppressNoClientHello,
+}
+
+#[derive(Debug)]
+pub struct SessionMachine {
+    pub state: SessionState,
+    pub target: SocketAddr,
+    pub client_hello_buffered: bool,
+    pub client_hello_bytes: usize,
+    pub trailing_early_bytes: usize,
+    pub client_hello_sent_to_direct: bool,
+    pub non_client_hello_data_sent_to_direct: bool,
+    pub server_bytes_committed: bool,
+    pub fallback_used: bool,
+    pub fallback_available: bool,
+}
+
+impl SessionMachine {
+    pub fn new(target: SocketAddr) -> Self {
+        Self {
+            state: SessionState::Accepted,
+            target,
+            client_hello_buffered: false,
+            client_hello_bytes: 0,
+            trailing_early_bytes: 0,
+            client_hello_sent_to_direct: false,
+            non_client_hello_data_sent_to_direct: false,
+            server_bytes_committed: false,
+            fallback_used: false,
+            fallback_available: true,
+        }
+    }
+
+    pub fn transition(&mut self, to: SessionState) -> Result<(), IllegalTransition> {
+        if !is_legal_transition(self.state, to) {
+            return Err(IllegalTransition {
+                from: self.state,
+                to,
+            });
+        }
+        self.state = to;
+        Ok(())
+    }
+
+    pub fn close(&mut self) {
+        if self.state != SessionState::Closed {
+            let _ = self.transition(SessionState::Closed);
+        }
+    }
+
+    pub fn on_tls_client_hello(
+        &mut self,
+        consumed: usize,
+        trailing: usize,
+    ) -> Result<(), IllegalTransition> {
+        self.client_hello_buffered = true;
+        self.client_hello_bytes = consumed;
+        self.trailing_early_bytes = trailing;
+        self.transition(SessionState::TlsClientHelloBuffered)
+    }
+
+    pub fn on_ch_sent_to_direct(&mut self) -> Result<(), IllegalTransition> {
+        if !self.client_hello_buffered || self.client_hello_sent_to_direct {
+            return Err(IllegalTransition {
+                from: self.state,
+                to: SessionState::DirectProbeWaiting,
+            });
+        }
+        self.client_hello_sent_to_direct = true;
+        self.transition(SessionState::DirectProbeWaiting)
+    }
+
+    pub fn on_direct_connect_failed(&mut self) -> Result<FailureKind, IllegalTransition> {
+        let kind = FailureKind::Reset;
+        self.fallback_used = true;
+        self.transition(SessionState::FallbackConnecting)?;
+        Ok(kind)
+    }
+
+    pub fn on_direct_server_byte(&mut self) -> Result<(), IllegalTransition> {
+        if self.server_bytes_committed {
+            return Err(IllegalTransition {
+                from: self.state,
+                to: SessionState::DirectCommitted,
+            });
+        }
+        self.server_bytes_committed = true;
+        self.transition(SessionState::DirectCommitted)
+    }
+
+    pub fn on_flush_to_direct_committed(&mut self) -> Result<(), IllegalTransition> {
+        self.non_client_hello_data_sent_to_direct = true;
+        self.transition(SessionState::DirectCommitted)
+    }
+
+    pub fn on_early_data_sent_to_direct(&mut self) -> Result<(), IllegalTransition> {
+        self.non_client_hello_data_sent_to_direct = true;
+        self.transition(SessionState::DirectCommitted)
+    }
+
+    pub fn on_direct_probe_failure(&mut self, failure: ProbeFailure) -> ProbeDecision {
+        let safe = self.state == SessionState::DirectProbeWaiting
+            && self.client_hello_buffered
+            && self.client_hello_sent_to_direct
+            && !self.non_client_hello_data_sent_to_direct
+            && !self.server_bytes_committed
+            && !self.fallback_used
+            && self.fallback_available;
+        if safe {
+            let kind = match failure {
+                ProbeFailure::Timeout => FailureKind::Timeout,
+                ProbeFailure::Reset | ProbeFailure::Eof => FailureKind::Reset,
+            };
+            self.fallback_used = true;
+            if self.transition(SessionState::FallbackConnecting).is_err() {
+                return ProbeDecision::SuppressUnsafe;
+            }
+            return ProbeDecision::Fallback(kind);
+        }
+        if self.state == SessionState::ProtocolProbe && !self.client_hello_sent_to_direct {
+            return ProbeDecision::SuppressNoClientHello;
+        }
+        ProbeDecision::SuppressUnsafe
+    }
+
+    pub fn on_fallback_connected(&mut self) -> Result<(), IllegalTransition> {
+        self.transition(SessionState::FallbackCommitted)
+    }
+
+    pub fn on_relay(&mut self) -> Result<(), IllegalTransition> {
+        self.transition(SessionState::Relay)
+    }
+
+    pub fn on_failed(&mut self) -> Result<(), IllegalTransition> {
+        self.transition(SessionState::Failed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BypassReason {
+    SelfListener,
+    SelfListenerV6,
+    UpstreamProxy,
+    ListenerPort,
+    UpstreamPort,
+    ExcludePort,
+    CapturePortMismatch,
+    ExcludeCidr,
+    CaptureCidrMismatch,
+}
+
+impl BypassReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SelfListener => "self_listener",
+            Self::SelfListenerV6 => "self_listener_v6",
+            Self::UpstreamProxy => "upstream_proxy",
+            Self::ListenerPort => "listener_port",
+            Self::UpstreamPort => "upstream_port",
+            Self::ExcludePort => "exclude_port",
+            Self::CapturePortMismatch => "capture_port_mismatch",
+            Self::ExcludeCidr => "exclude_cidr",
+            Self::CaptureCidrMismatch => "capture_cidr_mismatch",
+        }
+    }
+}
+
+fn ip_in_nets(ip: std::net::IpAddr, nets: &[IpNet]) -> bool {
+    nets.iter().any(|net| net.contains(&ip))
+}
+
+pub fn bypass_reason(config: &Config, target: SocketAddr) -> Option<BypassReason> {
+    let listener = config.listener.address;
+    let listener_v6 = config.effective_v6_listener();
+    if target == listener {
+        return Some(BypassReason::SelfListener);
+    }
+    if target == listener_v6 {
+        return Some(BypassReason::SelfListenerV6);
+    }
+    if target == config.upstream.address {
+        return Some(BypassReason::UpstreamProxy);
+    }
+    if target.port() == listener.port() {
+        return Some(BypassReason::ListenerPort);
+    }
+    if target.port() == config.upstream.address.port() {
+        return Some(BypassReason::UpstreamPort);
+    }
+    if config.firewall.exclude_ports.contains(&target.port()) {
+        return Some(BypassReason::ExcludePort);
+    }
+    if !config.firewall.capture_ports.is_empty()
+        && !config.firewall.capture_ports.contains(&target.port())
+    {
+        return Some(BypassReason::CapturePortMismatch);
+    }
+    if ip_in_nets(target.ip(), &config.firewall.exclude_cidrs) {
+        return Some(BypassReason::ExcludeCidr);
+    }
+    if !config.firewall.capture_cidrs.is_empty()
+        && !ip_in_nets(target.ip(), &config.firewall.capture_cidrs)
+    {
+        return Some(BypassReason::CaptureCidrMismatch);
+    }
+    None
+}
+
+fn lock_cache<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn cache_lookup(state: &SharedState, target: SocketAddr) -> Option<FailureKind> {
+    if !state.cache_enabled() {
+        return None;
+    }
+    lock_cache(&state.cache).lookup(target, std::time::Instant::now())
+}
+
+fn cache_record(state: &SharedState, target: SocketAddr, kind: FailureKind) {
+    if !state.cache_enabled() {
+        return;
+    }
+    lock_cache(&state.cache).record(target, kind, std::time::Instant::now());
+    state.counters.inc_cache_records(1);
+}
+
+fn cache_success(state: &SharedState, target: SocketAddr) {
+    if state.cache_enabled() {
+        lock_cache(&state.cache).success(target);
+    }
+}
+
+fn cache_remove(state: &SharedState, target: SocketAddr) {
+    if state.cache_enabled() {
+        lock_cache(&state.cache).remove(target);
+    }
+}
+
+async fn write_counted(
+    stream: &mut TcpStream,
+    data: &[u8],
+    counters: &crate::observability::Counters,
+    to_upstream: bool,
+) -> std::io::Result<()> {
+    let mut offset = 0_usize;
+    while offset < data.len() {
+        let written = stream.write(&data[offset..]).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "peer accepted zero bytes",
+            ));
+        }
+        offset += written;
+        if to_upstream {
+            counters.inc_bytes_client_to_upstream(written as u64);
+        } else {
+            counters.inc_bytes_upstream_to_client(written as u64);
+        }
+    }
+    Ok(())
+}
+
+pub async fn handle_session(
+    state: Arc<SharedState>,
+    mut client: TcpStream,
+    target: SocketAddr,
+    _guard: ActiveConnectionGuard,
+) {
+    let mut machine = SessionMachine::new(target);
+    if machine
+        .transition(SessionState::ResolveOriginalDestination)
+        .is_err()
+    {
+        return;
+    }
+    if let Some(reason) = bypass_reason(&state.config, target) {
+        tracing::debug!(reason = reason.as_str(), "bypassing target");
+        machine.close();
+        return;
+    }
+    if machine.transition(SessionState::BypassCheck).is_err() {
+        machine.close();
+        return;
+    }
+
+    if let Some(kind) = cache_lookup(&state, target) {
+        state.counters.inc_cache_hits(1);
+        tracing::debug!(failure = kind.as_str(), "failure cache hit");
+        if let Err(error) = machine.transition(SessionState::FallbackConnecting) {
+            tracing::error!(
+                from = machine.state.as_str(),
+                to = error.to.as_str(),
+                "illegal transition"
+            );
+            machine.close();
+            return;
+        }
+        machine.fallback_used = true;
+        run_fallback_connect(
+            state.clone(),
+            machine,
+            client,
+            target,
+            FallbackReplay::new(Vec::new(), Vec::new(), true),
+            _guard,
+        )
+        .await;
+        return;
+    }
+
+    if machine.transition(SessionState::DirectConnecting).is_err() {
+        machine.close();
+        return;
+    }
+    state.counters.inc_direct_attempts(1);
+    let connect_timeout = Duration::from_millis(state.config.probe.connect_timeout_ms);
+    let require_mark = state.config.firewall.enabled;
+    let connect_result = tokio::select! {
+        _ = state.wait_shutdown() => {
+            state.counters.inc_aborted_conns(1);
+            machine.close();
+            return;
+        }
+        result = connect_direct(target, connect_timeout, require_mark) => result,
+    };
+    let mut direct = match connect_result {
+        Ok(stream) => {
+            state.counters.inc_direct_successes(1);
+            cache_success(&state, target);
+            stream
+        }
+        Err(ConnectError::MarkFailed(message)) => {
+            state.counters.inc_direct_connect_failures(1);
+            tracing::error!(error = %sanitize_token(&message), "direct connect anti-loop mark failed, closing");
+            machine.close();
+            return;
+        }
+        Err(ConnectError::Timeout) => {
+            state.counters.inc_direct_connect_failures(1);
+            state.counters.inc_probe_connect_timeouts(1);
+            let kind = FailureKind::Timeout;
+            cache_record(&state, target, kind);
+            if machine.on_direct_connect_failed().is_err() {
+                machine.close();
+                return;
+            }
+            run_fallback_connect(
+                state.clone(),
+                machine,
+                client,
+                target,
+                FallbackReplay::new(Vec::new(), Vec::new(), false),
+                _guard,
+            )
+            .await;
+            return;
+        }
+        Err(ConnectError::Failed(_)) => {
+            state.counters.inc_direct_connect_failures(1);
+            state.counters.inc_probe_connect_failures(1);
+            let kind = FailureKind::Reset;
+            cache_record(&state, target, kind);
+            if machine.on_direct_connect_failed().is_err() {
+                machine.close();
+                return;
+            }
+            run_fallback_connect(
+                state.clone(),
+                machine,
+                client,
+                target,
+                FallbackReplay::new(Vec::new(), Vec::new(), false),
+                _guard,
+            )
+            .await;
+            return;
+        }
+    };
+
+    if machine.transition(SessionState::ProtocolProbe).is_err() {
+        machine.close();
+        return;
+    }
+
+    let probe_cfg = &state.config.probe;
+    let max_ch = probe_cfg.max_client_hello_bytes;
+    let max_early = probe_cfg.max_early_data_bytes;
+    let capacity = max_ch.saturating_add(max_early);
+    let chunk_bound = max_early.clamp(1, 8192);
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut direct_buffer = [0_u8; 16_384];
+    let mut client_buffer = [0_u8; 8192];
+
+    enum ProbeLoopOutcome {
+        TlsComplete {
+            consumed: usize,
+            trailing: Vec<u8>,
+            info: ClientHelloInfo,
+        },
+        NonTls(Vec<u8>),
+        Malformed(Vec<u8>),
+        BufferOverflow(Vec<u8>),
+        ClientHelloTimeout(Vec<u8>),
+        ServerFirst(Vec<u8>),
+        DirectClosed,
+        ClientIncompleteEof,
+        Shutdown,
+    }
+
+    let hello_deadline =
+        tokio::time::Instant::now() + Duration::from_millis(probe_cfg.client_hello_timeout_ms);
+    let probe_outcome = loop {
+        let remaining = capacity.saturating_sub(buffer.len());
+        if remaining == 0 {
+            break ProbeLoopOutcome::BufferOverflow(std::mem::take(&mut buffer));
+        }
+        let chunk_limit = chunk_bound.min(remaining);
+        tokio::select! {
+            _ = state.wait_shutdown() => {
+                break ProbeLoopOutcome::Shutdown;
+            }
+            result = client.read(&mut client_buffer[..chunk_limit]) => {
+                match result {
+                    Ok(0) => {
+                        state.counters.inc_tls_client_hello_incomplete_eof(1);
+                        break ProbeLoopOutcome::ClientIncompleteEof;
+                    }
+                    Ok(read) => {
+                        buffer.extend_from_slice(&client_buffer[..read]);
+                        match parse_client_hello(&buffer, max_ch) {
+                            ParseOutcome::NeedMore => {
+                                if buffer.len() >= max_ch {
+                                    break ProbeLoopOutcome::BufferOverflow(std::mem::take(&mut buffer));
+                                }
+                            }
+                            ParseOutcome::Complete(info) => {
+                                let consumed = info.consumed;
+                                if consumed > buffer.len() {
+                                    break ProbeLoopOutcome::Malformed(std::mem::take(&mut buffer));
+                                }
+                                let trailing = buffer[consumed..].to_vec();
+                                if trailing.len() > max_early {
+                                    break ProbeLoopOutcome::BufferOverflow(std::mem::take(&mut buffer));
+                                }
+                                buffer.truncate(consumed);
+                                break ProbeLoopOutcome::TlsComplete { consumed, trailing, info };
+                            }
+                            ParseOutcome::NotTls => {
+                                break ProbeLoopOutcome::NonTls(std::mem::take(&mut buffer));
+                            }
+                            ParseOutcome::Malformed(_) => {
+                                break ProbeLoopOutcome::Malformed(std::mem::take(&mut buffer));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        state.counters.inc_tls_client_hello_incomplete_eof(1);
+                        break ProbeLoopOutcome::ClientIncompleteEof;
+                    }
+                }
+            }
+            result = direct.read(&mut direct_buffer) => {
+                match result {
+                    Ok(0) => break ProbeLoopOutcome::DirectClosed,
+                    Ok(read) => break ProbeLoopOutcome::ServerFirst(direct_buffer[..read].to_vec()),
+                    Err(_) => break ProbeLoopOutcome::DirectClosed,
+                }
+            }
+            _ = tokio::time::sleep_until(hello_deadline) => {
+                break ProbeLoopOutcome::ClientHelloTimeout(std::mem::take(&mut buffer));
+            }
+        }
+    };
+
+    match probe_outcome {
+        ProbeLoopOutcome::Shutdown => {
+            state.counters.inc_aborted_conns(1);
+            machine.close();
+        }
+        ProbeLoopOutcome::ClientIncompleteEof => {
+            machine.close();
+        }
+        ProbeLoopOutcome::ServerFirst(data) => {
+            state.counters.inc_first_byte_committed_direct(1);
+            cache_success(&state, target);
+            if machine.on_direct_server_byte().is_err() {
+                machine.close();
+                return;
+            }
+            if write_counted(&mut client, &data, &state.counters, false)
+                .await
+                .is_err()
+            {
+                state.counters.inc_aborted_conns(1);
+                machine.close();
+                return;
+            }
+            if !buffer.is_empty() {
+                if write_counted(&mut direct, &buffer, &state.counters, true)
+                    .await
+                    .is_err()
+                {
+                    state.counters.inc_aborted_conns(1);
+                    machine.close();
+                    return;
+                }
+                state.counters.inc_replay_duplicates_prevented(1);
+            }
+            finish_relay(state.clone(), &mut machine, client, direct, &_guard).await;
+        }
+        ProbeLoopOutcome::NonTls(data) => {
+            state.counters.inc_non_tls(1);
+            cache_success(&state, target);
+            if machine.on_flush_to_direct_committed().is_err() {
+                machine.close();
+                return;
+            }
+            if !data.is_empty()
+                && write_counted(&mut direct, &data, &state.counters, true)
+                    .await
+                    .is_err()
+            {
+                state.counters.inc_aborted_conns(1);
+                machine.close();
+                return;
+            }
+            finish_relay(state.clone(), &mut machine, client, direct, &_guard).await;
+        }
+        ProbeLoopOutcome::Malformed(data) => {
+            state.counters.inc_tls_malformed(1);
+            if machine.on_flush_to_direct_committed().is_err() {
+                machine.close();
+                return;
+            }
+            if !data.is_empty()
+                && write_counted(&mut direct, &data, &state.counters, true)
+                    .await
+                    .is_err()
+            {
+                state.counters.inc_aborted_conns(1);
+                machine.close();
+                return;
+            }
+            finish_relay(state.clone(), &mut machine, client, direct, &_guard).await;
+        }
+        ProbeLoopOutcome::BufferOverflow(data) => {
+            state.counters.inc_retry_suppressed_buffer_overflow(1);
+            if machine.on_flush_to_direct_committed().is_err() {
+                machine.close();
+                return;
+            }
+            if !data.is_empty()
+                && write_counted(&mut direct, &data, &state.counters, true)
+                    .await
+                    .is_err()
+            {
+                state.counters.inc_aborted_conns(1);
+                machine.close();
+                return;
+            }
+            finish_relay(state.clone(), &mut machine, client, direct, &_guard).await;
+        }
+        ProbeLoopOutcome::ClientHelloTimeout(data) => {
+            state.counters.inc_tls_client_hello_timeouts(1);
+            if machine.on_flush_to_direct_committed().is_err() {
+                machine.close();
+                return;
+            }
+            if !data.is_empty()
+                && write_counted(&mut direct, &data, &state.counters, true)
+                    .await
+                    .is_err()
+            {
+                state.counters.inc_aborted_conns(1);
+                machine.close();
+                return;
+            }
+            finish_relay(state.clone(), &mut machine, client, direct, &_guard).await;
+        }
+        ProbeLoopOutcome::DirectClosed => {
+            state.counters.inc_probe_rst_or_eof_before_first_byte(1);
+            if let Some(decision) = handle_probe_failure_decision(&mut machine, ProbeFailure::Reset)
+            {
+                match decision {
+                    ProbeDecision::Fallback(_) => {
+                        // complete ClientHello was never sent; this path only happens with partial data.
+                        state.counters.inc_retry_suppressed_unsafe_replay(1);
+                        let _ = decision;
+                    }
+                    ProbeDecision::SuppressUnsafe => {
+                        state.counters.inc_retry_suppressed_unsafe_replay(1);
+                    }
+                    ProbeDecision::SuppressNoClientHello => {
+                        state.counters.inc_retry_suppressed_no_client_hello(1);
+                    }
+                }
+            }
+            machine.close();
+        }
+        ProbeLoopOutcome::TlsComplete {
+            consumed,
+            trailing,
+            info,
+        } => {
+            state.counters.inc_tls_client_hello(1);
+            let sni_redacted = redact_sni(info.sni.as_deref(), state.config.logging.log_targets);
+            let target_text = redact_target(&target.to_string(), state.config.logging.log_targets);
+            if state.config.logging.log_targets {
+                tracing::debug!(target = %target_text, sni = %sni_redacted, ech = info.ech_present, "tls client hello parsed");
+            } else {
+                tracing::debug!(sni = %sni_redacted, ech = info.ech_present, "tls client hello parsed");
+            }
+            let trailing_len = trailing.len();
+            if machine.on_tls_client_hello(consumed, trailing_len).is_err() {
+                machine.close();
+                return;
+            }
+            if trailing_len > 0 {
+                state.counters.inc_early_data_buffered_connections(1);
+            }
+            let send_timeout = Duration::from_millis(probe_cfg.server_first_byte_timeout_ms);
+            let ch_payload = buffer[..consumed].to_vec();
+            let send_result = tokio::select! {
+                _ = state.wait_shutdown() => {
+                    state.counters.inc_aborted_conns(1);
+                    machine.close();
+                    return;
+                }
+                result = tokio::time::timeout(send_timeout, write_counted(&mut direct, &ch_payload, &state.counters, true)) => result,
+            };
+            let ch_sent_ok = matches!(&send_result, Ok(Ok(())));
+            if !ch_sent_ok {
+                state.counters.inc_probe_rst_or_eof_before_first_byte(1);
+                let failure = if send_result.is_err() {
+                    ProbeFailure::Timeout
+                } else {
+                    ProbeFailure::Reset
+                };
+                let decision = machine.on_direct_probe_failure(failure);
+                match decision {
+                    ProbeDecision::Fallback(kind) => {
+                        state.counters.inc_retry_allowed(1);
+                        cache_record(&state, target, kind);
+                        drop(direct);
+                        machine.fallback_used = true;
+                        let replay_ch = ch_payload;
+                        run_fallback_connect(
+                            state.clone(),
+                            machine,
+                            client,
+                            target,
+                            FallbackReplay::new(replay_ch, trailing, false),
+                            _guard,
+                        )
+                        .await;
+                        return;
+                    }
+                    ProbeDecision::SuppressUnsafe => {
+                        state.counters.inc_retry_suppressed_unsafe_replay(1);
+                        machine.close();
+                        return;
+                    }
+                    ProbeDecision::SuppressNoClientHello => {
+                        state.counters.inc_retry_suppressed_no_client_hello(1);
+                        machine.close();
+                        return;
+                    }
+                }
+            }
+            if machine.on_ch_sent_to_direct().is_err() {
+                machine.close();
+                return;
+            }
+
+            let first_deadline = tokio::time::Instant::now()
+                + Duration::from_millis(probe_cfg.server_first_byte_timeout_ms);
+            enum FirstOutcome {
+                Data(Vec<u8>),
+                Closed,
+                Timeout,
+                Shutdown,
+            }
+            let first_outcome = tokio::select! {
+                _ = state.wait_shutdown() => FirstOutcome::Shutdown,
+                result = direct.read(&mut direct_buffer) => {
+                    match result {
+                        Ok(0) => FirstOutcome::Closed,
+                        Ok(read) => FirstOutcome::Data(direct_buffer[..read].to_vec()),
+                        Err(_) => FirstOutcome::Closed,
+                    }
+                }
+                _ = tokio::time::sleep_until(first_deadline) => FirstOutcome::Timeout,
+            };
+
+            match first_outcome {
+                FirstOutcome::Shutdown => {
+                    state.counters.inc_aborted_conns(1);
+                    machine.close();
+                }
+                FirstOutcome::Data(server_data) => {
+                    state.counters.inc_first_byte_committed_direct(1);
+                    cache_success(&state, target);
+                    if machine.on_direct_server_byte().is_err() {
+                        machine.close();
+                        return;
+                    }
+                    if write_counted(&mut client, &server_data, &state.counters, false)
+                        .await
+                        .is_err()
+                    {
+                        state.counters.inc_aborted_conns(1);
+                        machine.close();
+                        return;
+                    }
+                    if !trailing.is_empty() {
+                        if write_counted(&mut direct, &trailing, &state.counters, true)
+                            .await
+                            .is_err()
+                        {
+                            state.counters.inc_aborted_conns(1);
+                            machine.close();
+                            return;
+                        }
+                        state.counters.inc_early_data_expanded(1);
+                        state.counters.inc_replay_duplicates_prevented(1);
+                    }
+                    finish_relay(state.clone(), &mut machine, client, direct, &_guard).await;
+                }
+                FirstOutcome::Closed => {
+                    state.counters.inc_probe_rst_or_eof_before_first_byte(1);
+                    let decision = machine.on_direct_probe_failure(ProbeFailure::Reset);
+                    drop(direct);
+                    match decision {
+                        ProbeDecision::Fallback(kind) => {
+                            state.counters.inc_retry_allowed(1);
+                            cache_record(&state, target, kind);
+                            run_fallback_connect(
+                                state.clone(),
+                                machine,
+                                client,
+                                target,
+                                FallbackReplay::new(ch_payload, trailing, false),
+                                _guard,
+                            )
+                            .await;
+                        }
+                        ProbeDecision::SuppressUnsafe => {
+                            state.counters.inc_retry_suppressed_unsafe_replay(1);
+                            machine.close();
+                        }
+                        ProbeDecision::SuppressNoClientHello => {
+                            state.counters.inc_retry_suppressed_no_client_hello(1);
+                            machine.close();
+                        }
+                    }
+                }
+                FirstOutcome::Timeout => {
+                    state.counters.inc_probe_first_byte_timeouts(1);
+                    state.counters.inc_probe_rst_or_eof_before_first_byte(0);
+                    let decision = machine.on_direct_probe_failure(ProbeFailure::Timeout);
+                    drop(direct);
+                    match decision {
+                        ProbeDecision::Fallback(kind) => {
+                            state.counters.inc_retry_allowed(1);
+                            cache_record(&state, target, kind);
+                            run_fallback_connect(
+                                state.clone(),
+                                machine,
+                                client,
+                                target,
+                                FallbackReplay::new(ch_payload, trailing, false),
+                                _guard,
+                            )
+                            .await;
+                        }
+                        ProbeDecision::SuppressUnsafe => {
+                            state.counters.inc_retry_suppressed_unsafe_replay(1);
+                            machine.close();
+                        }
+                        ProbeDecision::SuppressNoClientHello => {
+                            state.counters.inc_retry_suppressed_no_client_hello(1);
+                            machine.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn handle_probe_failure_decision(
+    machine: &mut SessionMachine,
+    failure: ProbeFailure,
+) -> Option<ProbeDecision> {
+    let decision = machine.on_direct_probe_failure(failure);
+    Some(decision)
+}
+
+struct FallbackReplay {
+    client_hello: Vec<u8>,
+    trailing: Vec<u8>,
+    from_cache: bool,
+}
+
+impl FallbackReplay {
+    fn new(client_hello: Vec<u8>, trailing: Vec<u8>, from_cache: bool) -> Self {
+        Self {
+            client_hello,
+            trailing,
+            from_cache,
+        }
+    }
+}
+
+async fn run_fallback_connect(
+    state: Arc<SharedState>,
+    mut machine: SessionMachine,
+    client: TcpStream,
+    target: SocketAddr,
+    replay: FallbackReplay,
+    _guard: ActiveConnectionGuard,
+) {
+    state.counters.inc_fallback_attempts(1);
+    let proxy = state.config.upstream.address;
+    let upstream_cfg = state.config.upstream.clone();
+    let require_mark = state.config.firewall.enabled;
+    let connect_result = tokio::select! {
+        _ = state.wait_shutdown() => {
+            state.counters.inc_aborted_conns(1);
+            machine.close();
+            return;
+        }
+        result = connect_via_http_proxy(proxy, target, &upstream_cfg, &state.counters, require_mark) => result,
+    };
+    let mut fallback = match connect_result {
+        Ok(stream) => stream,
+        Err(error) => {
+            state.counters.inc_fallback_failures(1);
+            tracing::debug!(error = %describe_upstream_error(&error), "fallback upstream connection failed");
+            if replay.from_cache {
+                cache_remove(&state, target);
+            }
+            machine.close();
+            return;
+        }
+    };
+    if machine.on_fallback_connected().is_err() {
+        state.counters.inc_fallback_failures(1);
+        machine.close();
+        return;
+    }
+    state.counters.inc_fallback_successes(1);
+    if !replay.client_hello.is_empty()
+        && write_counted(&mut fallback, &replay.client_hello, &state.counters, true)
+            .await
+            .is_err()
+    {
+        state.counters.inc_aborted_conns(1);
+        machine.close();
+        return;
+    }
+    if !replay.trailing.is_empty() {
+        if write_counted(&mut fallback, &replay.trailing, &state.counters, true)
+            .await
+            .is_err()
+        {
+            state.counters.inc_aborted_conns(1);
+            machine.close();
+            return;
+        }
+        state.counters.inc_early_data_expanded(1);
+        state.counters.inc_replay_duplicates_prevented(1);
+    }
+    finish_relay(state, &mut machine, client, fallback, &_guard).await;
+}
+
+fn describe_upstream_error(error: &UpstreamError) -> String {
+    match error {
+        UpstreamError::ConnectTimeout => "connect_timeout".to_string(),
+        UpstreamError::ConnectFailed(_) => "connect_failed".to_string(),
+        UpstreamError::ResponseTimeout => "response_timeout".to_string(),
+        UpstreamError::HeaderOverflow(_) => "header_overflow".to_string(),
+        UpstreamError::AuthUnsupported => "auth_unsupported".to_string(),
+        UpstreamError::StatusNon200(code) => format!("status_non200({code})"),
+        UpstreamError::BadResponse(_) => "bad_response".to_string(),
+        UpstreamError::WriteFailed(_) => "write_failed".to_string(),
+    }
+}
+
+async fn finish_relay(
+    state: Arc<SharedState>,
+    machine: &mut SessionMachine,
+    client: TcpStream,
+    upstream: TcpStream,
+    _guard: &ActiveConnectionGuard,
+) {
+    let idle_timeout = if state.config.limits.relay_idle_timeout_ms == 0 {
+        None
+    } else {
+        Some(Duration::from_millis(
+            state.config.limits.relay_idle_timeout_ms,
+        ))
+    };
+    if machine.on_relay().is_err() {
+        machine.close();
+        return;
+    }
+    let shutdown = state.shutdown_receiver();
+    let result = relay_bidirectional(
+        client,
+        upstream,
+        &state.counters,
+        idle_timeout,
+        Some(shutdown),
+    )
+    .await;
+    match result {
+        Ok(_) => {
+            machine.close();
+        }
+        Err(RelayError::IdleTimeout) => {
+            state.counters.inc_aborted_conns(1);
+            machine.close();
+        }
+        Err(RelayError::Shutdown) => {
+            state.counters.inc_aborted_conns(1);
+            machine.close();
+        }
+        Err(RelayError::Io { direction, .. }) => {
+            state.counters.inc_relay_errors(1);
+            state.counters.inc_aborted_conns(1);
+            let direct_path = machine.state == SessionState::Relay && !machine.fallback_used;
+            let unsafe_replay_suppressed = direction == RelayDirection::Upstream
+                && direct_path
+                && (machine.server_bytes_committed || machine.non_client_hello_data_sent_to_direct)
+                && error_kind_is_reset_or_eof(direction, machine);
+            if unsafe_replay_suppressed {
+                state.counters.inc_retry_suppressed_unsafe_replay(1);
+            }
+            machine.close();
+        }
+    }
+}
+
+fn error_kind_is_reset_or_eof(_direction: RelayDirection, machine: &SessionMachine) -> bool {
+    machine.server_bytes_committed || machine.non_client_hello_data_sent_to_direct
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::FailureKind;
+
+    fn test_config() -> Config {
+        let text = r#"
+[listener]
+address = "127.0.0.1:17890"
+[upstream]
+kind = "http-connect"
+address = "127.0.0.1:17891"
+connect_timeout_ms = 1500
+[firewall]
+enabled = false
+capture_ports = [18080]
+[probe]
+connect_timeout_ms = 600
+client_hello_timeout_ms = 800
+max_client_hello_bytes = 16384
+server_first_byte_timeout_ms = 900
+[cache]
+enabled = true
+max_entries = 16
+reset_ttl_seconds = 60
+timeout_ttl_seconds = 90
+[logging]
+level = "info"
+"#;
+        Config::from_toml(text).expect("config valid")
+    }
+
+    #[test]
+    fn legal_and_illegal_transition_table_is_exact() {
+        use SessionState::*;
+        let legal: Vec<(SessionState, SessionState)> = vec![
+            (Accepted, ResolveOriginalDestination),
+            (ResolveOriginalDestination, BypassCheck),
+            (BypassCheck, DirectConnecting),
+            (BypassCheck, FallbackConnecting),
+            (DirectConnecting, ProtocolProbe),
+            (DirectConnecting, FallbackConnecting),
+            (DirectConnecting, Failed),
+            (ProtocolProbe, TlsClientHelloBuffered),
+            (ProtocolProbe, DirectCommitted),
+            (ProtocolProbe, Failed),
+            (TlsClientHelloBuffered, DirectProbeWaiting),
+            (TlsClientHelloBuffered, Failed),
+            (DirectProbeWaiting, DirectCommitted),
+            (DirectProbeWaiting, FallbackConnecting),
+            (DirectProbeWaiting, Failed),
+            (DirectCommitted, Relay),
+            (FallbackConnecting, FallbackCommitted),
+            (FallbackConnecting, Failed),
+            (FallbackCommitted, Relay),
+        ];
+        for from in ALL_STATES {
+            for to in ALL_STATES {
+                let expected = legal.contains(&(from, to)) || (to == Closed && from != Closed);
+                assert_eq!(
+                    is_legal_transition(from, to),
+                    expected,
+                    "transition {from:?} -> {to:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_connect_failure_always_allows_single_fallback() {
+        let target = "192.0.2.10:443".parse().unwrap();
+        let mut machine = SessionMachine::new(target);
+        machine
+            .transition(SessionState::ResolveOriginalDestination)
+            .unwrap();
+        machine.transition(SessionState::BypassCheck).unwrap();
+        machine.transition(SessionState::DirectConnecting).unwrap();
+        let kind = machine.on_direct_connect_failed().unwrap();
+        assert_eq!(kind, FailureKind::Reset);
+        assert_eq!(machine.state, SessionState::FallbackConnecting);
+        assert!(machine.fallback_used);
+        let conn = machine.transition(SessionState::ProtocolProbe);
+        assert!(conn.is_err());
+    }
+
+    #[test]
+    fn direct_probe_failure_before_client_hello_suppressed() {
+        let mut machine = SessionMachine::new("192.0.2.10:443".parse().unwrap());
+        machine
+            .transition(SessionState::ResolveOriginalDestination)
+            .unwrap();
+        machine.transition(SessionState::BypassCheck).unwrap();
+        machine.transition(SessionState::DirectConnecting).unwrap();
+        machine.transition(SessionState::ProtocolProbe).unwrap();
+        let decision = machine.on_direct_probe_failure(ProbeFailure::Reset);
+        assert_eq!(decision, ProbeDecision::SuppressNoClientHello);
+        assert_eq!(machine.state, SessionState::ProtocolProbe);
+    }
+
+    #[test]
+    fn client_hello_probe_failure_replays_once_with_kind() {
+        let mut machine = SessionMachine::new("192.0.2.10:443".parse().unwrap());
+        machine
+            .transition(SessionState::ResolveOriginalDestination)
+            .unwrap();
+        machine.transition(SessionState::BypassCheck).unwrap();
+        machine.transition(SessionState::DirectConnecting).unwrap();
+        machine.transition(SessionState::ProtocolProbe).unwrap();
+        machine.on_tls_client_hello(120, 0).unwrap();
+        machine.on_ch_sent_to_direct().unwrap();
+        assert_eq!(machine.state, SessionState::DirectProbeWaiting);
+        let decision = machine.on_direct_probe_failure(ProbeFailure::Timeout);
+        assert_eq!(decision, ProbeDecision::Fallback(FailureKind::Timeout));
+        assert_eq!(machine.state, SessionState::FallbackConnecting);
+        // A second probe failure cannot fall back again.
+        let second = machine.on_direct_probe_failure(ProbeFailure::Reset);
+        assert_eq!(second, ProbeDecision::SuppressUnsafe);
+    }
+
+    #[test]
+    fn client_hello_probe_failure_after_trailing_data_sent_is_unsafe() {
+        let mut machine = SessionMachine::new("192.0.2.10:443".parse().unwrap());
+        machine
+            .transition(SessionState::ResolveOriginalDestination)
+            .unwrap();
+        machine.transition(SessionState::BypassCheck).unwrap();
+        machine.transition(SessionState::DirectConnecting).unwrap();
+        machine.transition(SessionState::ProtocolProbe).unwrap();
+        machine.on_tls_client_hello(120, 8).unwrap();
+        machine.on_ch_sent_to_direct().unwrap();
+        machine.non_client_hello_data_sent_to_direct = true;
+        let decision = machine.on_direct_probe_failure(ProbeFailure::Reset);
+        assert_eq!(decision, ProbeDecision::SuppressUnsafe);
+        assert_eq!(machine.state, SessionState::DirectProbeWaiting);
+    }
+
+    #[test]
+    fn server_first_byte_commit_forbids_fallback_forever() {
+        let mut machine = SessionMachine::new("192.0.2.10:443".parse().unwrap());
+        machine
+            .transition(SessionState::ResolveOriginalDestination)
+            .unwrap();
+        machine.transition(SessionState::BypassCheck).unwrap();
+        machine.transition(SessionState::DirectConnecting).unwrap();
+        machine.transition(SessionState::ProtocolProbe).unwrap();
+        machine.on_tls_client_hello(120, 0).unwrap();
+        machine.on_ch_sent_to_direct().unwrap();
+        machine.on_direct_server_byte().unwrap();
+        assert_eq!(machine.state, SessionState::DirectCommitted);
+        assert_eq!(
+            machine.transition(SessionState::FallbackConnecting),
+            Err(IllegalTransition {
+                from: SessionState::DirectCommitted,
+                to: SessionState::FallbackConnecting
+            })
+        );
+        let decision = machine.on_direct_probe_failure(ProbeFailure::Reset);
+        assert_eq!(decision, ProbeDecision::SuppressUnsafe);
+    }
+
+    #[test]
+    fn non_tls_flush_marks_app_data_and_commits_direct() {
+        let mut machine = SessionMachine::new("192.0.2.10:443".parse().unwrap());
+        machine
+            .transition(SessionState::ResolveOriginalDestination)
+            .unwrap();
+        machine.transition(SessionState::BypassCheck).unwrap();
+        machine.transition(SessionState::DirectConnecting).unwrap();
+        machine.transition(SessionState::ProtocolProbe).unwrap();
+        machine.on_flush_to_direct_committed().unwrap();
+        assert_eq!(machine.state, SessionState::DirectCommitted);
+        assert!(machine.non_client_hello_data_sent_to_direct);
+        assert!(machine
+            .transition(SessionState::FallbackConnecting)
+            .is_err());
+    }
+
+    #[test]
+    fn fallback_flow_reaches_relay_only_after_commit() {
+        let mut machine = SessionMachine::new("192.0.2.10:443".parse().unwrap());
+        machine
+            .transition(SessionState::ResolveOriginalDestination)
+            .unwrap();
+        machine.transition(SessionState::BypassCheck).unwrap();
+        machine
+            .transition(SessionState::FallbackConnecting)
+            .unwrap();
+        assert!(machine.transition(SessionState::Relay).is_err());
+        machine.on_fallback_connected().unwrap();
+        assert_eq!(machine.state, SessionState::FallbackCommitted);
+        machine.on_relay().unwrap();
+        assert_eq!(machine.state, SessionState::Relay);
+        machine.close();
+        assert_eq!(machine.state, SessionState::Closed);
+    }
+
+    #[test]
+    fn bypass_reasons_cover_self_proxy_ports_cidrs() {
+        let mut cfg = test_config();
+        assert_eq!(
+            bypass_reason(&cfg, "127.0.0.1:17890".parse().unwrap()),
+            Some(BypassReason::SelfListener)
+        );
+        assert_eq!(
+            bypass_reason(&cfg, "127.0.0.1:17891".parse().unwrap()),
+            Some(BypassReason::UpstreamProxy)
+        );
+        assert_eq!(
+            bypass_reason(&cfg, "192.0.2.10:18080".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            bypass_reason(&cfg, "192.0.2.10:443".parse().unwrap()),
+            Some(BypassReason::CapturePortMismatch)
+        );
+        cfg.firewall.exclude_ports = vec![18080];
+        assert_eq!(
+            bypass_reason(&cfg, "192.0.2.10:18080".parse().unwrap()),
+            Some(BypassReason::ExcludePort)
+        );
+        cfg.firewall.exclude_ports.clear();
+        cfg.firewall.exclude_cidrs = vec!["192.0.2.0/24".parse().unwrap()];
+        assert_eq!(
+            bypass_reason(&cfg, "192.0.2.10:18080".parse().unwrap()),
+            Some(BypassReason::ExcludeCidr)
+        );
+        cfg.firewall.exclude_cidrs.clear();
+        cfg.firewall.capture_cidrs = vec!["198.51.100.0/24".parse().unwrap()];
+        assert_eq!(
+            bypass_reason(&cfg, "192.0.2.10:18080".parse().unwrap()),
+            Some(BypassReason::CaptureCidrMismatch)
+        );
+        assert_eq!(
+            bypass_reason(&cfg, "198.51.100.7:18080".parse().unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn ipv6_self_and_capture_bypass() {
+        let mut cfg = test_config();
+        cfg.listener.address = "[::1]:17890".parse().unwrap();
+        cfg.firewall.capture_ports = vec![18080];
+        assert_eq!(
+            bypass_reason(&cfg, "[::1]:17890".parse().unwrap()),
+            Some(BypassReason::SelfListener)
+        );
+        assert_eq!(
+            bypass_reason(&cfg, "[2001:db8::10]:18080".parse().unwrap()),
+            None
+        );
+        cfg.firewall.capture_cidrs = vec!["2001:db8::/32".parse().unwrap()];
+        assert_eq!(
+            bypass_reason(&cfg, "[2001:db8::10]:18080".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            bypass_reason(&cfg, "[2001:db9::10]:18080".parse().unwrap()),
+            Some(BypassReason::CaptureCidrMismatch)
+        );
+    }
+}
