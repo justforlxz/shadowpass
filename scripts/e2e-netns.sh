@@ -1,0 +1,975 @@
+#!/usr/bin/env bash
+# End-to-end tests for shadowpass inside a rootless user+network namespace.
+# The host network, routing table and nftables ruleset are never touched.
+#
+# Topology:
+#   root netns (client + shadowpass daemon + mock HTTP CONNECT proxy)
+#     lo: listener 127.0.0.1:17890, upstream proxy 127.0.0.1:17891
+#     veth0 198.51.100.1/24, 2001:db8:1::1/64
+#   peer netns (origins, entered through `nsenter -n`)
+#     veth1 198.51.100.2/24, 2001:db8:1::2/64
+#     lo: 198.51.100.{10,20,30,99}, 2001:db8:1::{10,20,30}
+set -uo pipefail
+
+BASE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+if [[ "${SP_E2E_INSIDE:-}" != "1" ]]; then
+    if ! command -v unshare >/dev/null 2>&1; then
+        echo "SKIP: unshare not available"
+        exit 77
+    fi
+    if ! unshare -Urn true >/dev/null 2>&1; then
+        echo "SKIP: rootless unshare -Urn unavailable (no user namespaces or CAP_SYS_ADMIN)"
+        exit 77
+    fi
+    exec unshare -Urn env SP_E2E_INSIDE=1 BASE_DIR="$BASE_DIR" bash "$0" "$@"
+fi
+
+unset http_proxy https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy || true
+
+BIN_DIR="${SP_BIN_DIR:-target/release}"
+SP_BIN="${SP_BIN:-$BASE_DIR/$BIN_DIR/shadowpass}"
+SP_MOCK="${SP_MOCK:-$BASE_DIR/$BIN_DIR/sp-mock}"
+if [[ ! -x "$SP_BIN" || ! -x "$SP_MOCK" ]]; then
+    echo "error: $SP_BIN or $SP_MOCK not found; run cargo build --release (or set SP_BIN_DIR=target/debug)" >&2
+    exit 1
+fi
+for tool in curl jq python3 nft ip nsenter timeout; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "error: required tool missing: $tool" >&2
+        exit 1
+    fi
+done
+
+WORK="${SP_E2E_WORK:-$HOME/.cache/shadowpass-e2e-$$}"
+mkdir -p "$WORK"
+WORK="$(cd "$WORK" && pwd)"
+CFG="$WORK/config.toml"
+CFG2="$WORK/config2.toml"
+PIDS=()
+PEER=""
+DAEMON=""
+PASS=0
+FAIL=0
+FAILED_NAMES=()
+CASE_FAILED=0
+CASE_NAME=""
+
+die() {
+    echo "FATAL: $*" >&2
+    exit 1
+}
+
+cleanup() {
+    local rc=$?
+    set +e
+    for pid in ${PIDS[@]+"${PIDS[@]}"}; do
+        kill "$pid" 2>/dev/null
+    done
+    for pid in ${PIDS[@]+"${PIDS[@]}"}; do
+        wait "$pid" 2>/dev/null
+    done
+    if [[ -n "$PEER" ]]; then
+        kill "$PEER" 2>/dev/null
+        wait "$PEER" 2>/dev/null
+    fi
+    nft delete table inet shadowpass 2>/dev/null
+    nft delete table inet shadowpass2 2>/dev/null
+    rm -rf "$WORK" 2>/dev/null || rm -rf "$WORK" 2>/dev/null || true
+    exit "$rc"
+}
+trap cleanup EXIT INT TERM
+
+case_fail() {
+    echo "  detail: $*"
+    CASE_FAILED=1
+}
+eq() {
+    local label="$1" got="$2" want="$3"
+    if [[ "$got" != "$want" ]]; then
+        case_fail "$label: got='$got' want='$want'"
+    fi
+}
+numeq() {
+    local label="$1" got="$2" want="$3"
+    if [[ "$got" != "$want" ]]; then
+        case_fail "$label: got=$got want=$want"
+    fi
+}
+numge() {
+    local label="$1" got="$2" want="$3"
+    if [[ -z "$got" ]] || (( got < want )); then
+        case_fail "$label: got=$got want>=$want"
+    fi
+}
+record_case() {
+    if (( CASE_FAILED == 0 )); then
+        echo "PASS $1"
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL $1"
+        FAIL=$((FAIL + 1))
+        FAILED_NAMES+=("$1")
+    fi
+}
+
+wait_file() {
+    local path="$1"
+    for _ in $(seq 1 100); do
+        if [[ -s "$path" ]]; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
+# Start a process in the peer netns.
+ns() {
+    nsenter -t "$PEER" -n -- "$@"
+}
+
+start_http_origin() {
+    local name="$1" listen="$2" body="$3"
+    ns python3 "$BASE_DIR/scripts/mock_http_origin.py" --listen "$listen" \
+        --body "$body" --stats-file "$WORK/$name.json" --ready-file "$WORK/$name.ready" \
+        >"$WORK/$name.log" 2>&1 &
+    PIDS+=($!)
+    wait_file "$WORK/$name.ready" || die "http origin $name did not become ready"
+}
+
+start_mock_origin() {
+    local name="$1" listen="$2" mode="$3"
+    shift 3
+    ns "$SP_MOCK" origin --mode "$mode" --listen "$listen" \
+        --stats-file "$WORK/$name.json" --ready-file "$WORK/$name.ready" "$@" \
+        >"$WORK/$name.log" 2>&1 &
+    PIDS+=($!)
+    wait_file "$WORK/$name.ready" || die "mock origin $name did not become ready"
+}
+
+wait_daemon() {
+    local cfg="$1" out="$2"
+    for _ in $(seq 1 120); do
+        if "$SP_BIN" --config "$cfg" status >"$out" 2>/dev/null; then
+            if jq -e '.ok == true' "$out" >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
+stats_field() {
+    local cfg="$1" field="$2"
+    "$SP_BIN" --config "$cfg" stats 2>/dev/null | jq -r ".stats.$field // 0"
+}
+main_stat() {
+    stats_field "$CFG" "$1"
+}
+proxy_count() {
+    local file="$1" target="${2:-}"
+    if [[ ! -f "$file" ]]; then
+        echo 0
+        return
+    fi
+    if [[ -n "$target" ]]; then
+        jq --arg t "$target" '[.requests[]? | select(.target == $t)] | length' "$file" 2>/dev/null || echo 0
+    else
+        jq -r '.connect_requests // 0' "$file" 2>/dev/null || echo 0
+    fi
+}
+proxy_c2o() {
+    local file="$1" target="$2"
+    if [[ ! -f "$file" ]]; then
+        echo 0
+        return
+    fi
+    jq --arg t "$target" '[.requests[]? | select(.target == $t) | .client_to_origin_bytes] | add // 0' "$file" 2>/dev/null || echo 0
+}
+origin_field() {
+    local file="$1" field="$2"
+    if [[ ! -f "$file" ]]; then
+        echo 0
+        return
+    fi
+    jq -r ".$field // 0" "$file" 2>/dev/null || echo 0
+}
+o_field() {
+    origin_field "$WORK/$1.json" "$2"
+}
+proxy_field() {
+    local file="$1" field="$2"
+    origin_field "$file" "$field"
+}
+
+sleep_short() {
+    sleep 0.25
+}
+
+# --- namespace and network setup -------------------------------------------
+ip link set lo up || die "root lo up"
+unshare -n sleep 600 &
+PEER=$!
+sleep 0.2
+kill -0 "$PEER" 2>/dev/null || die "peer netns holder did not start"
+ip link add v0 type veth peer name v1 || die "veth add"
+ip link set v1 netns "$PEER" || die "move v1 into peer netns"
+ip link set v0 up || die "v0 up"
+ip addr add 198.51.100.1/24 dev v0 || die "v0 v4 addr"
+ip -6 addr add 2001:db8:1::1/64 dev v0 nodad || die "v0 v6 addr"
+ns ip link set lo up || die "peer lo up"
+ns ip link set v1 up || die "peer v1 up"
+ns ip addr add 198.51.100.2/24 dev v1 || die "peer v1 v4 addr"
+ns ip -6 addr add 2001:db8:1::2/64 dev v1 nodad || die "peer v1 v6 addr"
+for addr in 198.51.100.10 198.51.100.20 198.51.100.30 198.51.100.99; do
+    ns ip addr add "$addr/32" dev lo || die "peer lo $addr"
+done
+for addr in 2001:db8:1::10 2001:db8:1::20 2001:db8:1::30; do
+    ns ip -6 addr add "$addr/64" dev v1 nodad || die "peer v1 $addr"
+done
+
+# --- origins in the peer netns ---------------------------------------------
+start_http_origin http_direct "198.51.100.10:18080" DIRECT_OK
+start_http_origin http_v6_direct "[2001:db8:1::10]:18080" V6DIRECT_OK
+start_http_origin http_fallback "198.51.100.20:18081" FALLBACK_OK
+start_http_origin http_v6_fallback "[2001:db8:1::20]:18081" V6FALLBACK_OK
+start_http_origin http_bypass_cidr "198.51.100.99:18080" BYPASS_OK
+start_http_origin http_bypass_port "198.51.100.10:18084" BYPORT_OK
+start_http_origin http_direct_only "198.51.100.10:18089" EXTRA_OK
+
+start_mock_origin rst_ch_18443 "198.51.100.10:18443" rst-after-ch
+for port in 18445 18446 18447 18448 18449; do
+    start_mock_origin "rst_ch_$port" "198.51.100.10:$port" rst-after-ch
+done
+start_mock_origin tls_http "198.51.100.20:18444" tls-http
+start_mock_origin direct_firstbyte "198.51.100.10:18082" rst-after-first --first-byte 90 --rst-delay-ms 150
+start_mock_origin direct_nontls_rst "198.51.100.10:18083" rst-after-first --first-byte 90 --rst-delay-ms 100
+start_mock_origin echo_half "198.51.100.10:18088" echo
+
+# --- mock proxies in the root netns ---------------------------------------
+"$SP_MOCK" proxy --listen 127.0.0.1:17891 --mode ok \
+    --stats-file "$WORK/proxy_main.json" --ready-file "$WORK/proxy_main.ready" \
+    --map 198.51.100.30:18080=198.51.100.20:18081 \
+    --map 198.51.100.30:18086=198.51.100.20:18081 \
+    --map 198.51.100.30:18087=198.51.100.20:18081 \
+    --map 198.51.100.10:18443=198.51.100.20:18444 \
+    --map 198.51.100.10:18445=198.51.100.20:18444 \
+    --map 198.51.100.10:18446=198.51.100.20:18444 \
+    --map 198.51.100.10:18447=198.51.100.20:18444 \
+    --map 198.51.100.10:18448=198.51.100.20:18444 \
+    --map 198.51.100.10:18449=198.51.100.20:18444 \
+    "--map" "[2001:db8:1::30]:18080=[2001:db8:1::20]:18081" \
+    >"$WORK/proxy_main.log" 2>&1 &
+PIDS+=($!)
+wait_file "$WORK/proxy_main.ready" || die "main mock proxy did not become ready"
+
+"$SP_MOCK" proxy --listen 127.0.0.1:17892 --mode status --status 403 \
+    --stats-file "$WORK/proxy2.json" --ready-file "$WORK/proxy2.ready" \
+    >"$WORK/proxy2.log" 2>&1 &
+PIDS+=($!)
+wait_file "$WORK/proxy2.ready" || die "403 mock proxy did not become ready"
+
+# --- shadowpass configs and daemons ---------------------------------------
+cat >"$CFG" <<EOF
+[listener]
+address = "127.0.0.1:17890"
+max_connections = 4096
+
+[upstream]
+kind = "http-connect"
+address = "127.0.0.1:17891"
+connect_timeout_ms = 500
+response_timeout_ms = 1500
+max_response_bytes = 4096
+
+[firewall]
+enabled = true
+table = "shadowpass"
+chain = "output"
+priority = "auto"
+capture_protocols = ["tcp"]
+capture_ports = [18080, 18082, 18083, 18084, 18085, 18086, 18087, 18088, 18089, 18443, 18445, 18446, 18447, 18448, 18449]
+capture_cidrs = ["198.51.100.0/24", "2001:db8:1::/64"]
+exclude_uids = []
+exclude_cidrs = ["198.51.100.99/32", "203.0.113.0/24"]
+exclude_ports = [18084]
+
+[probe]
+connect_timeout_ms = 500
+client_hello_timeout_ms = 400
+max_client_hello_bytes = 16384
+server_first_byte_timeout_ms = 500
+max_early_data_bytes = 4096
+
+[cache]
+enabled = true
+max_entries = 256
+reset_ttl_seconds = 1
+timeout_ttl_seconds = 1
+
+[logging]
+level = "info"
+log_targets = false
+
+[control]
+socket_path = "$WORK/control.sock"
+EOF
+
+cat >"$CFG2" <<EOF
+[listener]
+address = "127.0.0.1:17895"
+max_connections = 256
+
+[upstream]
+kind = "http-connect"
+address = "127.0.0.1:17892"
+connect_timeout_ms = 500
+response_timeout_ms = 1500
+max_response_bytes = 4096
+
+[firewall]
+enabled = true
+table = "shadowpass2"
+chain = "output"
+priority = "auto"
+capture_protocols = ["tcp"]
+capture_ports = [18085]
+capture_cidrs = ["198.51.100.30/32"]
+exclude_cidrs = []
+exclude_ports = []
+
+[probe]
+connect_timeout_ms = 500
+client_hello_timeout_ms = 400
+max_client_hello_bytes = 16384
+server_first_byte_timeout_ms = 500
+max_early_data_bytes = 4096
+
+[cache]
+enabled = true
+max_entries = 64
+reset_ttl_seconds = 1
+timeout_ttl_seconds = 1
+
+[logging]
+level = "info"
+log_targets = false
+
+[control]
+socket_path = "$WORK/control2.sock"
+EOF
+
+"$SP_BIN" --config "$CFG" check-config >"$WORK/check_config.json" 2>"$WORK/check_config.err" \
+    || die "check-config failed"
+"$SP_BIN" --config "$CFG" run >"$WORK/daemon.log" 2>&1 &
+DAEMON=$!
+PIDS+=($!)
+wait_daemon "$CFG" "$WORK/status.json" || die "main daemon did not become ready"
+sleep 0.25
+
+CH_LEN=$(python3 - "$BASE_DIR/scripts" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import raw_tls_probe
+print(len(raw_tls_probe.client_hello("example.test")))
+PY
+)
+EARLY_RECORD_LEN=15
+GET_LEN=$(printf 'GET / HTTP/1.0\r\nHost: example.test\r\nConnection: close\r\n\r\n' | wc -c | tr -d ' ')
+
+# --- case 1: transparent capture by plain curl (no --proxy) ----------------
+case1() {
+    CASE_FAILED=0
+    local acc0 direct0 accepted body
+    acc0=$(main_stat accepted)
+    direct0=$(main_stat direct_successes)
+    body=$(curl -sS --max-time 3 "http://198.51.100.10:18080/case1")
+    sleep_short
+    eq "response body" "$body" "DIRECT_OK"
+    numeq "accepted_delta" "$(( $(main_stat accepted) - acc0 ))" 1
+    numeq "direct_successes_delta" "$(( $(main_stat direct_successes) - direct0 ))" 1
+    numeq "proxy_connect_requests" "$(proxy_count "$WORK/proxy_main.json")" 0
+    numeq "http_direct_requests" "$(origin_field "$WORK/http_direct.json" requests)" 1
+    record_case "1 transparent-capture-plain-curl"
+}
+
+# --- case 2: direct success bypasses upstream proxy ------------------------
+case2() {
+    CASE_FAILED=0
+    local direct0 body
+    direct0=$(main_stat direct_successes)
+    body=$(curl -sS --max-time 3 "http://198.51.100.10:18080/case2")
+    sleep_short
+    eq "response body" "$body" "DIRECT_OK"
+    numeq "direct_successes_delta" "$(( $(main_stat direct_successes) - direct0 ))" 1
+    numeq "proxy_connect_requests" "$(proxy_count "$WORK/proxy_main.json")" 0
+    numeq "http_direct_requests" "$(origin_field "$WORK/http_direct.json" requests)" 2
+    record_case "2 direct-success-no-proxy"
+}
+
+# --- case 3: TCP connect failure falls back through HTTP CONNECT -----------
+case3() {
+    CASE_FAILED=0
+    local da0 dcf0 fa0 fs0 cr0 target="198.51.100.30:18080"
+    local fb_req0 acc0 pc0 body
+    da0=$(main_stat direct_attempts)
+    dcf0=$(main_stat direct_connect_failures)
+    fa0=$(main_stat fallback_attempts)
+    fs0=$(main_stat fallback_successes)
+    cr0=$(main_stat cache_records)
+    acc0=$(main_stat accepted)
+    fb_req0=$(origin_field "$WORK/http_fallback.json" requests)
+    pc0=$(proxy_count "$WORK/proxy_main.json" "$target")
+    body=$(curl -sS --max-time 3 "http://$target/case3")
+    sleep_short
+    eq "response body" "$body" "FALLBACK_OK"
+    numeq "direct_attempts_delta" "$(( $(main_stat direct_attempts) - da0 ))" 1
+    numeq "direct_connect_failures_delta" "$(( $(main_stat direct_connect_failures) - dcf0 ))" 1
+    numeq "fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa0 ))" 1
+    numeq "fallback_successes_delta" "$(( $(main_stat fallback_successes) - fs0 ))" 1
+    numeq "cache_records_delta" "$(( $(main_stat cache_records) - cr0 ))" 1
+    numeq "accepted_delta" "$(( $(main_stat accepted) - acc0 ))" 1
+    numeq "proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 1
+    numeq "fallback_origin_requests_delta" "$(( $(origin_field "$WORK/http_fallback.json" requests) - fb_req0 ))" 1
+    numge "proxy_target_c2o" "$(proxy_c2o "$WORK/proxy_main.json" "$target")" 1
+    record_case "3 connect-failure-fallback"
+}
+
+# --- case 4: ClientHello then RST falls back once, business request once ---
+case4() {
+    CASE_FAILED=0
+    local target="198.51.100.10:18443"
+    local d_acc0 d_ch0 d_rst0 d_app0 f_acc0 f_ch0 f_appc0 f_appb0 pc0
+    local fa0 tls0 fb0 pc1 d_ch d_f_ch
+    d_acc0=$(o_field rst_ch_18443 accepted_connections)
+    d_ch0=$(o_field rst_ch_18443 client_hello_bytes)
+    d_rst0=$(o_field rst_ch_18443 rst_after_client_hello)
+    d_app0=$(o_field rst_ch_18443 application_data_bytes)
+    f_acc0=$(o_field tls_http accepted_connections)
+    f_ch0=$(o_field tls_http client_hello_bytes)
+    f_appc0=$(o_field tls_http application_data_chunks)
+    f_appb0=$(o_field tls_http application_data_bytes)
+    pc0=$(proxy_count "$WORK/proxy_main.json" "$target")
+    fa0=$(main_stat fallback_attempts)
+    tls0=$(main_stat tls_client_hello)
+    fb0=$(main_stat fallback_successes)
+    local out rc cmt0
+    cmt0=$(main_stat first_byte_committed_direct)
+    out=$(python3 "$BASE_DIR/scripts/tls_https_client.py" --target "$target" --path / --expect OK 2>&1)
+    rc=$?
+    if (( rc != 0 )); then
+        case_fail "tls client rc=$rc output=$out"
+    fi
+    case_fail_if_no_ok=$(grep -c OK <<<"$out" || true)
+    if (( case_fail_if_no_ok < 1 )); then
+        case_fail "tls client did not get OK body: $out"
+    fi
+    sleep_short
+    numeq "direct_accepted_delta" "$(( $(o_field rst_ch_18443 accepted_connections) - d_acc0 ))" 1
+    numeq "direct_rst_after_ch_delta" "$(( $(o_field rst_ch_18443 rst_after_client_hello) - d_rst0 ))" 1
+    d_ch=$(( $(o_field rst_ch_18443 client_hello_bytes) - d_ch0 ))
+    d_f_ch=$(( $(o_field tls_http client_hello_bytes) - f_ch0 ))
+    numge "direct_ch_bytes_delta" "$d_ch" 1
+    numeq "fallback_ch_bytes_equals_direct" "$d_f_ch" "$d_ch"
+    numeq "direct_app_bytes_delta" "$(( $(o_field rst_ch_18443 application_data_bytes) - d_app0 ))" 0
+    numeq "fallback_accepted_delta" "$(( $(o_field tls_http accepted_connections) - f_acc0 ))" 1
+    numge "fallback_app_chunks_delta" "$(( $(o_field tls_http application_data_chunks) - f_appc0 ))" 1
+    numeq "fallback_get_bytes_delta" "$(( $(o_field tls_http application_data_bytes) - f_appb0 ))" "$GET_LEN"
+    numeq "proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 1
+    numeq "fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa0 ))" 1
+    numeq "tls_client_hello_delta" "$(( $(main_stat tls_client_hello) - tls0 ))" 1
+    numeq "fallback_successes_delta" "$(( $(main_stat fallback_successes) - fb0 ))" 1
+    numeq "first_byte_committed_direct_delta" "$(( $(main_stat first_byte_committed_direct) - cmt0 ))" 0
+    record_case "4 client-hello-rst-fallback-once"
+}
+
+# --- case 5: ClientHello fragmentation 1/2/5/arbitrary --------------------
+case5() {
+    CASE_FAILED=0
+    local spec port sizes target tag
+    for spec in "18445:1" "18446:2" "18447:5" "18448:13,7,3,1"; do
+        port="${spec%%:*}"
+        sizes="${spec#*:}"
+        target="198.51.100.10:$port"
+        tag="rst_ch_$port"
+        local d_acc0 d_ch0 d_ch d_f_ch f_ch0 pc0 pc1 f_ch_delta
+        d_acc0=$(o_field "$tag" accepted_connections)
+        d_ch0=$(o_field "$tag" client_hello_bytes)
+        f_ch0=$(o_field tls_http client_hello_bytes)
+        pc0=$(proxy_count "$WORK/proxy_main.json" "$target")
+        local rc=0
+        python3 "$BASE_DIR/scripts/raw_tls_probe.py" --target "$target" --mode ch \
+            --chunk-sizes "$sizes" --settle-ms 300 >"$WORK/raw_$port.out" 2>&1 || rc=$?
+        if (( rc != 0 )); then
+            case_fail "raw probe port $port rc=$rc: $(cat "$WORK/raw_$port.out")"
+        fi
+        sleep_short
+        pc1=$(proxy_count "$WORK/proxy_main.json" "$target")
+        d_ch=$(( $(o_field "$tag" client_hello_bytes) - d_ch0 ))
+        d_f_ch=$(( $(o_field tls_http client_hello_bytes) - f_ch0 ))
+        numeq "port=$port direct_accepted_delta" "$(( $(o_field "$tag" accepted_connections) - d_acc0 ))" 1
+        numeq "port=$port direct_ch_bytes_delta" "$d_ch" "$CH_LEN"
+        numeq "port=$port fallback_ch_bytes_delta" "$d_f_ch" "$CH_LEN"
+        numeq "port=$port proxy_count_delta" "$(( pc1 - pc0 ))" 1
+        numeq "port=$port proxy_c2o" "$(proxy_c2o "$WORK/proxy_main.json" "$target")" "$CH_LEN"
+    done
+    record_case "5 client-hello-fragmentation"
+}
+
+# --- case 6: trailing early TLS record buffered, sent once to final upstream
+case6() {
+    CASE_FAILED=0
+    local target="198.51.100.10:18449"
+    local d_app0 f_ch0 pc0 c_buf0 c_exp0 c_dup0 fa0
+    d_app0=$(o_field rst_ch_18449 application_data_bytes)
+    f_ch0=$(o_field tls_http client_hello_bytes)
+    pc0=$(proxy_count "$WORK/proxy_main.json" "$target")
+    c_buf0=$(main_stat early_data_buffered_connections)
+    c_exp0=$(main_stat early_data_expanded)
+    c_dup0=$(main_stat replay_duplicates_prevented)
+    fa0=$(main_stat fallback_attempts)
+    local rc=0
+    python3 "$BASE_DIR/scripts/raw_tls_probe.py" --target "$target" --mode ch-early \
+        --settle-ms 300 >"$WORK/raw_early.out" 2>&1 || rc=$?
+    if (( rc != 0 )); then
+        case_fail "raw early probe rc=$rc: $(cat "$WORK/raw_early.out")"
+    fi
+    sleep_short
+    numeq "direct_app_bytes_delta" "$(( $(o_field rst_ch_18449 application_data_bytes) - d_app0 ))" 0
+    numeq "fallback_ch_bytes_delta" "$(( $(o_field tls_http client_hello_bytes) - f_ch0 ))" "$CH_LEN"
+    numeq "proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 1
+    numeq "proxy_c2o_exact_once" "$(proxy_c2o "$WORK/proxy_main.json" "$target")" "$(( CH_LEN + EARLY_RECORD_LEN ))"
+    numeq "early_data_buffered_delta" "$(( $(main_stat early_data_buffered_connections) - c_buf0 ))" 1
+    numeq "early_data_expanded_delta" "$(( $(main_stat early_data_expanded) - c_exp0 ))" 1
+    numeq "replay_duplicates_prevented_delta" "$(( $(main_stat replay_duplicates_prevented) - c_dup0 ))" 1
+    numeq "fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa0 ))" 1
+    record_case "6 early-record-not-duplicated"
+}
+
+# --- case 7: server first byte then RST commits DIRECT, no fallback/replay -
+case7() {
+    CASE_FAILED=0
+    local d_acc0 d_ch0 d_rst0 d_app0 fb0 pc0 retry0 cmt0
+    d_acc0=$(o_field direct_firstbyte accepted_connections)
+    d_ch0=$(o_field direct_firstbyte client_hello_bytes)
+    d_rst0=$(o_field direct_firstbyte rst_after_first_byte)
+    d_app0=$(o_field direct_firstbyte application_data_bytes)
+    fb0=$(main_stat fallback_attempts)
+    retry0=$(main_stat retry_allowed)
+    cmt0=$(main_stat first_byte_committed_direct)
+    pc0=$(proxy_count "$WORK/proxy_main.json")
+    local out rc=0
+    out=$(python3 "$BASE_DIR/scripts/raw_tls_probe.py" --target "198.51.100.10:18082" --mode ch --settle-ms 250 --read-first-byte 2>&1) || rc=$?
+    sleep_short
+    if (( rc != 0 )); then
+        case_fail "raw tls probe rc=$rc output=$out"
+    fi
+    if ! grep -q 'first_byte=5a' <<<"$out"; then
+        case_fail "client did not receive server first byte 0x5a: $out"
+    fi
+    numeq "direct_accepted_delta" "$(( $(o_field direct_firstbyte accepted_connections) - d_acc0 ))" 1
+    numeq "direct_ch_bytes_delta" "$(( $(o_field direct_firstbyte client_hello_bytes) - d_ch0 ))" "$CH_LEN"
+    numeq "direct_rst_after_first_byte_delta" "$(( $(o_field direct_firstbyte rst_after_first_byte) - d_rst0 ))" 1
+    numeq "direct_app_bytes_delta" "$(( $(o_field direct_firstbyte application_data_bytes) - d_app0 ))" 0
+    numeq "fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fb0 ))" 0
+    numeq "retry_allowed_delta" "$(( $(main_stat retry_allowed) - retry0 ))" 0
+    numeq "first_byte_committed_direct_delta" "$(( $(main_stat first_byte_committed_direct) - cmt0 ))" 1
+    numeq "proxy_connect_total_delta" "$(( $(proxy_count "$WORK/proxy_main.json") - pc0 ))" 0
+    record_case "7 first-byte-rst-no-fallback"
+}
+
+# --- case 8: non-TLS direct, connect-failure fallback, no replay after data
+case8() {
+    CASE_FAILED=0
+    local body rc
+    local acc0 direct0
+    acc0=$(main_stat accepted)
+    direct0=$(main_stat direct_successes)
+    body=$(curl -sS --max-time 3 -X POST --data-binary "payload-xyz" "http://198.51.100.10:18080/case8")
+    sleep_short
+    eq "non-tls direct body" "$body" "DIRECT_OK"
+    numeq "non-tls direct_successes_delta" "$(( $(main_stat direct_successes) - direct0 ))" 1
+    numeq "non-tls direct accepted_delta" "$(( $(main_stat accepted) - acc0 ))" 1
+
+    local target="198.51.100.30:18086"
+    local fa0 fs0 pc0 fb_req0 fb_bytes0
+    fa0=$(main_stat fallback_attempts)
+    fs0=$(main_stat fallback_successes)
+    pc0=$(proxy_count "$WORK/proxy_main.json" "$target")
+    fb_req0=$(origin_field "$WORK/http_fallback.json" requests)
+    fb_bytes0=$(origin_field "$WORK/http_fallback.json" request_bytes)
+    body=$(curl -sS --max-time 3 -X POST --data-binary "payload-xyz" "http://$target/case8fb")
+    sleep_short
+    eq "connect-fail fallback body" "$body" "FALLBACK_OK"
+    numeq "fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa0 ))" 1
+    numeq "fallback_successes_delta" "$(( $(main_stat fallback_successes) - fs0 ))" 1
+    numeq "proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 1
+    numeq "fallback_origin_requests_delta" "$(( $(origin_field "$WORK/http_fallback.json" requests) - fb_req0 ))" 1
+    numeq "fallback_origin_post_bytes_delta" "$(( $(origin_field "$WORK/http_fallback.json" request_bytes) - fb_bytes0 ))" 11
+
+    local n_acc0 n_rst0 n_app0 fb1 retry1 pc_before
+    n_acc0=$(o_field direct_nontls_rst accepted_connections)
+    n_rst0=$(o_field direct_nontls_rst rst_after_first_byte)
+    n_app0=$(o_field direct_nontls_rst application_data_bytes)
+    fb1=$(main_stat fallback_attempts)
+    retry1=$(main_stat retry_allowed)
+    pc_before=$(proxy_count "$WORK/proxy_main.json")
+    rc=0
+    curl -sS --max-time 2 "http://198.51.100.10:18083/case8app" -o "$WORK/case8app.out" \
+        2>"$WORK/case8app.err" || rc=$?
+    sleep_short
+    numeq "non-tls-rst accepted_delta" "$(( $(o_field direct_nontls_rst accepted_connections) - n_acc0 ))" 1
+    numeq "non-tls-rst rst_after_first_byte_delta" "$(( $(o_field direct_nontls_rst rst_after_first_byte) - n_rst0 ))" 1
+    numge "non-tls-rst app_bytes_delta" "$(( $(o_field direct_nontls_rst application_data_bytes) - n_app0 ))" 1
+    numeq "non-tls-rst fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fb1 ))" 0
+    numeq "non-tls-rst retry_allowed_delta" "$(( $(main_stat retry_allowed) - retry1 ))" 0
+    numeq "non-tls-rst proxy_connect_delta" "$(( $(proxy_count "$WORK/proxy_main.json") - pc_before ))" 0
+    record_case "8 non-tls-behavior"
+}
+
+# --- case 9: fallback non-200 fails fast, no recursion --------------------
+case9() {
+    CASE_FAILED=0
+    "$SP_BIN" --config "$CFG2" run >"$WORK/daemon2.log" 2>&1 &
+    local daemon2=$!
+    PIDS+=($daemon2)
+    if ! wait_daemon "$CFG2" "$WORK/status2.json"; then
+        case_fail "second daemon did not start: $(tail -5 "$WORK/daemon2.log")"
+        record_case "9 fallback-non200-fail-fast"
+        return
+    fi
+    sleep 0.15
+    local prio2
+    prio2=$(jq -r '.status.firewall_priority // empty' "$WORK/status2.json")
+    if [[ -n "$prio2" ]] && (( prio2 < 0 && prio2 > -150 && prio2 != -100 )); then
+        :
+    else
+        case_fail "second daemon priority expected in (-150,0) excluding -100, got '$prio2'"
+    fi
+    echo "  info: second table shadowpass2 runtime priority=$prio2"
+
+    local d2_dcf0 d2_fa0 d2_ff0 d2_sn0 d2_fs0 p2c0
+    d2_dcf0=$(stats_field "$CFG2" direct_connect_failures)
+    d2_fa0=$(stats_field "$CFG2" fallback_attempts)
+    d2_ff0=$(stats_field "$CFG2" fallback_failures)
+    d2_sn0=$(stats_field "$CFG2" http_connect_status_non200)
+    d2_fs0=$(stats_field "$CFG2" fallback_successes)
+    p2c0=$(proxy_count "$WORK/proxy2.json")
+    local start_ns end_ns elapsed_ms rc=0
+    start_ns=$(date +%s%N)
+    timeout 2 curl -sS --max-time 1 "http://198.51.100.30:18085/case9" \
+        -o "$WORK/case9.out" 2>"$WORK/case9.err" || rc=$?
+    end_ns=$(date +%s%N)
+    elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
+    sleep_short
+    if (( rc == 0 )); then
+        case_fail "curl unexpectedly succeeded with fallback 403"
+    fi
+    if (( rc == 124 )); then
+        case_fail "curl hung until timeout wrapper"
+    fi
+    if (( elapsed_ms > 1500 )); then
+        case_fail "fail-fast took ${elapsed_ms}ms > 1500ms"
+    fi
+    numeq "direct_connect_failures_delta" "$(( $(stats_field "$CFG2" direct_connect_failures) - d2_dcf0 ))" 1
+    numeq "fallback_attempts_delta" "$(( $(stats_field "$CFG2" fallback_attempts) - d2_fa0 ))" 1
+    numeq "fallback_failures_delta" "$(( $(stats_field "$CFG2" fallback_failures) - d2_ff0 ))" 1
+    numeq "http_connect_status_non200_delta" "$(( $(stats_field "$CFG2" http_connect_status_non200) - d2_sn0 ))" 1
+    numeq "fallback_successes_delta" "$(( $(stats_field "$CFG2" fallback_successes) - d2_fs0 ))" 0
+    numeq "proxy2_connect_requests_delta" "$(( $(proxy_count "$WORK/proxy2.json") - p2c0 ))" 1
+    numeq "proxy2_requests_count" "$(jq -r '.requests | length' "$WORK/proxy2.json")" 1
+    numeq "proxy2_status" "$(jq -r '.requests[0].response_status' "$WORK/proxy2.json")" 403
+
+    kill -TERM "$daemon2" 2>/dev/null
+    for _ in $(seq 1 60); do
+        if ! kill -0 "$daemon2" 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+    wait "$daemon2" 2>/dev/null || true
+    if nft list table inet shadowpass2 >/dev/null 2>&1; then
+        case_fail "daemon2 SIGTERM did not remove its table"
+    fi
+    if ! nft list table inet shadowpass >/dev/null 2>&1; then
+        case_fail "main table disappeared during daemon2 cleanup"
+    fi
+    record_case "9 fallback-non200-fail-fast"
+}
+
+# --- case 10: failure cache TTL expiry re-probes --------------------------
+case10() {
+    CASE_FAILED=0
+    local target="198.51.100.30:18087"
+    local da0 fa0 ch0 cr0 pc0 fb_req0 body
+    da0=$(main_stat direct_attempts)
+    fa0=$(main_stat fallback_attempts)
+    ch0=$(main_stat cache_hits)
+    cr0=$(main_stat cache_records)
+    pc0=$(proxy_count "$WORK/proxy_main.json" "$target")
+    fb_req0=$(origin_field "$WORK/http_fallback.json" requests)
+    body=$(curl -sS --max-time 3 "http://$target/case10-1")
+    sleep 0.2
+    eq "attempt1 body" "$body" "FALLBACK_OK"
+    numeq "attempt1 direct_attempts_delta" "$(( $(main_stat direct_attempts) - da0 ))" 1
+    numeq "attempt1 fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa0 ))" 1
+    numeq "attempt1 cache_records_delta" "$(( $(main_stat cache_records) - cr0 ))" 1
+    numeq "attempt1 cache_hits_delta" "$(( $(main_stat cache_hits) - ch0 ))" 0
+    numeq "attempt1 proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 1
+
+    local da1 ch1 fa1 body2
+    da1=$(main_stat direct_attempts)
+    ch1=$(main_stat cache_hits)
+    fa1=$(main_stat fallback_attempts)
+    body2=$(curl -sS --max-time 3 "http://$target/case10-2")
+    sleep 0.2
+    eq "attempt2 body" "$body2" "FALLBACK_OK"
+    numeq "attempt2 direct_attempts_delta" "$(( $(main_stat direct_attempts) - da1 ))" 0
+    numeq "attempt2 cache_hits_delta" "$(( $(main_stat cache_hits) - ch1 ))" 1
+    numeq "attempt2 fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa1 ))" 1
+    numeq "attempt2 proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 2
+
+    sleep 1.15
+    local da2 ch2 fa2 cr2 body3
+    da2=$(main_stat direct_attempts)
+    ch2=$(main_stat cache_hits)
+    fa2=$(main_stat fallback_attempts)
+    cr2=$(main_stat cache_records)
+    body3=$(curl -sS --max-time 3 "http://$target/case10-3")
+    sleep 0.2
+    eq "attempt3 body" "$body3" "FALLBACK_OK"
+    numeq "attempt3 direct_attempts_delta" "$(( $(main_stat direct_attempts) - da2 ))" 1
+    numeq "attempt3 cache_hits_delta" "$(( $(main_stat cache_hits) - ch2 ))" 0
+    numeq "attempt3 fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa2 ))" 1
+    numeq "attempt3 cache_records_delta" "$(( $(main_stat cache_records) - cr2 ))" 1
+    numeq "attempt3 proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$target") - pc0 ))" 3
+    numeq "fallback_origin_requests_delta" "$(( $(origin_field "$WORK/http_fallback.json" requests) - fb_req0 ))" 3
+    record_case "10 cache-ttl-reprobe"
+}
+
+# --- case 11: IPv4 and IPv6 original destination / authority --------------
+case11() {
+    CASE_FAILED=0
+    local v6target="[2001:db8:1::10]:18080"
+    local acc0 direct0 body pc_v6 fb0
+    acc0=$(main_stat accepted)
+    direct0=$(main_stat direct_successes)
+    pc_v6="[2001:db8:1::30]:18080"
+    local pc0=$(proxy_count "$WORK/proxy_main.json" "$pc_v6")
+    body=$(curl -sS --max-time 3 "http://$v6target/ipv6-direct")
+    sleep_short
+    eq "ipv6 direct body" "$body" "V6DIRECT_OK"
+    numeq "ipv6 direct accepted_delta" "$(( $(main_stat accepted) - acc0 ))" 1
+    numeq "ipv6 direct direct_successes_delta" "$(( $(main_stat direct_successes) - direct0 ))" 1
+    numeq "ipv6 direct proxy_target_count" "$(proxy_count "$WORK/proxy_main.json" "$pc_v6")" 0
+    numeq "ipv6 direct origin requests" "$(origin_field "$WORK/http_v6_direct.json" requests)" 1
+
+    local fb=0 d_a0 d_c0 f_a0 fs0 req0
+    d_a0=$(main_stat direct_attempts)
+    d_c0=$(main_stat direct_connect_failures)
+    f_a0=$(main_stat fallback_attempts)
+    fs0=$(main_stat fallback_successes)
+    req0=$(origin_field "$WORK/http_v6_fallback.json" requests)
+    body=$(curl -sS --max-time 3 "http://$pc_v6/ipv6-fallback")
+    sleep_short
+    eq "ipv6 fallback body" "$body" "V6FALLBACK_OK"
+    numeq "ipv6 fallback direct_attempts_delta" "$(( $(main_stat direct_attempts) - d_a0 ))" 1
+    numeq "ipv6 fallback direct_connect_failures_delta" "$(( $(main_stat direct_connect_failures) - d_c0 ))" 1
+    numeq "ipv6 fallback fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - f_a0 ))" 1
+    numeq "ipv6 fallback fallback_successes_delta" "$(( $(main_stat fallback_successes) - fs0 ))" 1
+    numeq "ipv6 fallback proxy_target_count_delta" "$(( $(proxy_count "$WORK/proxy_main.json" "$pc_v6") - pc0 ))" 1
+    numge "ipv6 fallback proxy_target_c2o" "$(proxy_c2o "$WORK/proxy_main.json" "$pc_v6")" 1
+    numeq "ipv6 fallback origin requests_delta" "$(( $(origin_field "$WORK/http_v6_fallback.json" requests) - req0 ))" 1
+    record_case "11 ipv4-ipv6"
+}
+
+# --- case 12: bypass rules ------------------------------------------------
+case12() {
+    CASE_FAILED=0
+    local acc0 da0 pc0 direct0 body
+    acc0=$(main_stat accepted)
+    da0=$(main_stat direct_attempts)
+    direct0=$(main_stat direct_successes)
+    pc0=$(proxy_count "$WORK/proxy_main.json")
+    body=$(curl -sS --max-time 3 "http://198.51.100.99:18080/bypass")
+    sleep_short
+    eq "bypass cidr body" "$body" "BYPASS_OK"
+    numeq "bypass cidr accepted_delta" "$(( $(main_stat accepted) - acc0 ))" 0
+    numeq "bypass cidr direct_attempts_delta" "$(( $(main_stat direct_attempts) - da0 ))" 0
+    numeq "bypass cidr direct_successes_delta" "$(( $(main_stat direct_successes) - direct0 ))" 0
+    numeq "bypass cidr origin requests" "$(origin_field "$WORK/http_bypass_cidr.json" requests)" 1
+
+    local acc1 da1
+    acc1=$(main_stat accepted)
+    da1=$(main_stat direct_attempts)
+    body=$(curl -sS --max-time 3 "http://198.51.100.10:18084/byport")
+    sleep_short
+    eq "bypass port body" "$body" "BYPORT_OK"
+    numeq "bypass port accepted_delta" "$(( $(main_stat accepted) - acc1 ))" 0
+    numeq "bypass port direct_attempts_delta" "$(( $(main_stat direct_attempts) - da1 ))" 0
+    numeq "bypass port origin requests" "$(origin_field "$WORK/http_bypass_port.json" requests)" 1
+    numeq "bypass rules proxy_connect_total" "$(proxy_count "$WORK/proxy_main.json")" "$pc0"
+
+    local rules
+    rules=$(nft list table inet shadowpass 2>&1)
+    if ! grep -q 'managed-by=shadowpass' <<<"$rules"; then
+        case_fail "nft table missing ownership comment"
+    fi
+    if ! grep -qE 'meta mark 0x0*5350 .*return' <<<"$rules"; then
+        case_fail "nft table missing 0x5350 mark return rule"
+    fi
+    if ! grep -q 'redirect to :17890' <<<"$rules"; then
+        case_fail "nft table missing redirect rule to listener port"
+    fi
+    if grep -qi 'udp' <<<"$rules"; then
+        case_fail "nft table unexpectedly mentions udp"
+    fi
+    if grep -q 'dport 53' <<<"$rules"; then
+        case_fail "nft table unexpectedly captures DNS port 53"
+    fi
+    if ! grep -q '2001:db8:1::/64' <<<"$rules"; then
+        case_fail "nft table missing IPv6 capture CIDR scope"
+    fi
+    record_case "12 bypass-rules"
+}
+
+# --- case 13: concurrency, early close, half-close, no leak/hang ----------
+case13() {
+    CASE_FAILED=0
+    local fd_before fd_after active0 direct0 direct_req0 fb_req0 pc0 half0
+    fd_before=$(ls "/proc/$DAEMON/fd" 2>/dev/null | wc -l | tr -d ' ')
+    active0=$(main_stat active_connections)
+    direct0=$(main_stat direct_successes)
+    direct_req0=$(origin_field "$WORK/http_direct.json" requests)
+    fb_req0=$(origin_field "$WORK/http_fallback.json" requests)
+    pc0=$(proxy_count "$WORK/proxy_main.json" "198.51.100.30:18080")
+    half0=$(main_stat half_closes)
+    local jobs=() p
+    for i in $(seq 1 12); do
+        (
+            out=$(curl -sS --max-time 5 "http://198.51.100.30:18080/case13-fb-$i") || exit 1
+            [[ "$out" == "FALLBACK_OK" ]]
+        ) &
+        jobs+=($!)
+        (
+            out=$(curl -sS --max-time 5 "http://198.51.100.10:18080/case13-direct-$i") || exit 1
+            [[ "$out" == "DIRECT_OK" ]]
+        ) &
+        jobs+=($!)
+    done
+    local job_fail=0
+    for p in "${jobs[@]}"; do
+        if ! wait "$p"; then
+            job_fail=$((job_fail + 1))
+        fi
+    done
+    numeq "parallel curl failures" "$job_fail" 0
+    sleep 0.4
+    numeq "direct concurrency requests_delta" "$(( $(origin_field "$WORK/http_direct.json" requests) - direct_req0 ))" 12
+    numeq "fallback concurrency requests_delta" "$(( $(origin_field "$WORK/http_fallback.json" requests) - fb_req0 ))" 12
+    local proxy_delta=$(( $(proxy_count "$WORK/proxy_main.json" "198.51.100.30:18080") - pc0 ))
+    numeq "fallback concurrency proxy_target_delta" "$proxy_delta" 12
+
+    timeout 10 python3 - "198.51.100.10" 18080 <<'PY' || case_fail "early-close clients failed or hung"
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+for i in range(6):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(2)
+    s.connect((host, port))
+    s.sendall(b"GET /early-close HTTP/1.0\r\n\r\n")
+    s.close()
+PY
+    sleep 0.2
+    timeout 10 python3 - "198.51.100.10" 18088 <<'PY' || case_fail "half-close echo clients failed or hung"
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+payload = b"hello-half-close"
+for _ in range(3):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(3)
+    s.connect((host, port))
+    s.sendall(payload)
+    s.shutdown(socket.SHUT_WR)
+    received = bytearray()
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        received.extend(chunk)
+    s.close()
+    if bytes(received) != payload:
+        raise SystemExit(f"half-close echo mismatch: {bytes(received)!r}")
+PY
+    sleep 0.5
+    numeq "active_connections_after" "$(main_stat active_connections)" 0
+    numeq "active_connections_before" "$active0" 0
+    numge "half_close_counter_delta" "$(( $(main_stat half_closes) - half0 ))" 1
+    numge "direct_successes_delta" "$(( $(main_stat direct_successes) - direct0 ))" 12
+    if ! kill -0 "$DAEMON" 2>/dev/null; then
+        case_fail "daemon died during concurrency/close tests"
+    fi
+    fd_after=$(ls "/proc/$DAEMON/fd" 2>/dev/null | wc -l | tr -d ' ')
+    if (( fd_after > fd_before + 4 )); then
+        case_fail "fd leak: before=$fd_before after=$fd_after"
+    fi
+    record_case "13 concurrency-close-halfclose-no-leak"
+}
+
+case1
+case2
+case3
+case4
+case5
+case6
+case7
+case8
+case9
+case10
+case11
+case12
+case13
+
+# --- daemon SIGTERM cleanup check -----------------------------------------
+if kill -TERM "$DAEMON" 2>/dev/null; then
+    for _ in $(seq 1 100); do
+        if ! kill -0 "$DAEMON" 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+    wait "$DAEMON" 2>/dev/null || true
+fi
+if nft list table inet shadowpass >/dev/null 2>&1; then
+    echo "FAIL cleanup-sigterm-removes-table"
+    FAIL=$((FAIL + 1))
+    FAILED_NAMES+=("cleanup-sigterm-removes-table")
+else
+    echo "PASS cleanup-sigterm-removes-table"
+    PASS=$((PASS + 1))
+fi
+if [[ -e "$WORK/control.sock" ]]; then
+    echo "FAIL cleanup-removes-control-socket"
+    FAIL=$((FAIL + 1))
+    FAILED_NAMES+=("cleanup-removes-control-socket")
+else
+    echo "PASS cleanup-removes-control-socket"
+    PASS=$((PASS + 1))
+fi
+
+if command -v mihomo >/dev/null 2>&1; then
+    echo "SKIP optional-mihomo-coexistence: mihomo binary present but coexistence test is not part of this script"
+else
+    echo "SKIP optional-mihomo-coexistence: mihomo not installed (optional per handoff)"
+fi
+
+echo "E2E SUMMARY: PASS=$PASS FAIL=$FAIL SKIP_OPTIONAL=1"
+if (( FAIL > 0 )); then
+    echo "FAILED: ${FAILED_NAMES[*]}"
+    echo "daemon log tail:"
+    tail -n 30 "$WORK/daemon.log" 2>/dev/null || true
+    exit 1
+fi
+exit 0
