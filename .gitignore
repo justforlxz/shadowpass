@@ -25,3 +25,7 @@ rustc-ice-*.txt
 
 # Phase-0 experiment evidence is part of the deliverable
 !experiments/evidence/*.log
+
+# Python bytecode
+__pycache__/
+*.pyc
