@@ -1,0 +1,2108 @@
+{
+  "environment": {
+    "cpu_model": "AMD Ryzen 5 4500U with Radeon Graphics",
+    "mem_total": "15706424 kB",
+    "kernel": "6.6.0-amd64-desktop",
+    "machine": "x86_64",
+    "rustc": "rustc 1.103.0-nightly (bd0fb336e 2026-12-21)",
+    "cargo": "cargo 1.103.0-nightly (27b02cce6 2026-12-18)",
+    "python": "3.12.13",
+    "nft": "nftables v1.1.3 (Commodore Bullmoose #4)",
+    "curl": "curl 8.14.1 (x86_64-pc-linux-gnu) libcurl/8.14.1 OpenSSL/3.2.4 zlib/1.3.2 brotli/1.1.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.2 libssh2/1.11.1 nghttp2/1.59.0 librtmp/2.3 OpenLDAP/2.5.13",
+    "topology": "root netns (client + daemon + mock proxy) <-> veth 198.51.100.0/24 <-> peer netns (mock origins); listener 127.0.0.1:17890",
+    "repeats": 3,
+    "latency_samples_per_repeat": 30,
+    "bulk_seconds": 1.0,
+    "conn_seconds": 1.0,
+    "bulk_payload_bytes": 1048576,
+    "bulk_payload_bytes_500": 1048576,
+    "warmup": "one warmup request per target before latency/bulk; cached group prewarms all three targets",
+    "loopback_note": "client and daemon share root netns and listener is loopback REDIRECT; data path crosses veth to peer netns origins. This is not internet performance."
+  },
+  "groups": {
+    "baseline": {
+      "latency": {
+        "connect": {
+          "samples": 90,
+          "median_ms": 0.0435115,
+          "p95_ms": 0.28316635,
+          "p99_ms": 0.758119319999999,
+          "note": "connect latency is client-to-listener for transparent groups; upstream probe/fallback time is in TTFB"
+        },
+        "http": {
+          "samples": 90,
+          "connect": {
+            "median_ms": 0.0995595,
+            "p95_ms": 0.3867139999999999,
+            "p99_ms": 0.50532486
+          },
+          "ttfb": {
+            "median_ms": 0.6928305,
+            "p95_ms": 2.13713045,
+            "p99_ms": 2.9216574399999997
+          }
+        },
+        "tls": {
+          "samples": 90,
+          "connect": {
+            "median_ms": 0.222027,
+            "p95_ms": 0.39041549999999997,
+            "p99_ms": 0.4662816499999999
+          },
+          "handshake": {
+            "median_ms": 44.6017565,
+            "p95_ms": 46.66279025,
+            "p99_ms": 48.292615319999996
+          },
+          "ttfb": {
+            "median_ms": 0.13346750000000002,
+            "p95_ms": 0.6843623,
+            "p99_ms": 1.1435378399999994
+          }
+        }
+      },
+      "bulk": {
+        "1": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 1,
+              "payload_bytes": 1048576,
+              "seconds": 1.0014766739914194,
+              "connections": 241,
+              "bytes": 252706816,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 252.3342006487564,
+              "conns_per_sec": 240.64464630962027,
+              "cpu_percent": null,
+              "rss_kb_before": 0,
+              "rss_kb_after": 0,
+              "rss_hwm_kb": 0,
+              "rss_delta_kb_per_conn": null
+            },
+            {
+              "concurrency": 1,
+              "payload_bytes": 1048576,
+              "seconds": 1.002731237997068,
+              "connections": 223,
+              "bytes": 233832448,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 233.19553549271566,
+              "conns_per_sec": 222.392592900005,
+              "cpu_percent": null,
+              "rss_kb_before": 0,
+              "rss_kb_after": 0,
+              "rss_hwm_kb": 0,
+              "rss_delta_kb_per_conn": null
+            },
+            {
+              "concurrency": 1,
+              "payload_bytes": 1048576,
+              "seconds": 1.0006787950114813,
+              "connections": 216,
+              "bytes": 226492416,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 226.33877836634016,
+              "conns_per_sec": 215.85347973474518,
+              "cpu_percent": null,
+              "rss_kb_before": 0,
+              "rss_kb_after": 0,
+              "rss_hwm_kb": 0,
+              "rss_delta_kb_per_conn": null
+            }
+          ],
+          "median_throughput_mbps": 233.19553549271566,
+          "p95_throughput_mbps": 250.42033413315232,
+          "p99_throughput_mbps": 251.95142734563558,
+          "median_conns_per_sec": 222.392592900005,
+          "median_cpu_percent": null,
+          "median_rss_kb": null,
+          "median_rss_delta_kb_per_conn": null,
+          "errors": 0
+        },
+        "10": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 10,
+              "payload_bytes": 1048576,
+              "seconds": 1.0216276890132576,
+              "connections": 462,
+              "bytes": 484442112,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 474.1865527038523,
+              "conns_per_sec": 452.21953649888263,
+              "cpu_percent": null,
+              "rss_kb_before": 0,
+              "rss_kb_after": 0,
+              "rss_hwm_kb": 0,
+              "rss_delta_kb_per_conn": null
+            },
+            {
+              "concurrency": 10,
+              "payload_bytes": 1048576,
+              "seconds": 1.017564150999533,
+              "connections": 455,
+              "bytes": 477102080,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 468.86683216124715,
+              "conns_per_sec": 447.1462556469413,
+              "cpu_percent": null,
+              "rss_kb_before": 0,
+              "rss_kb_after": 0,
+              "rss_hwm_kb": 0,
+              "rss_delta_kb_per_conn": null
+            },
+            {
+              "concurrency": 10,
+              "payload_bytes": 1048576,
+              "seconds": 1.0190462589962408,
+              "connections": 522,
+              "bytes": 547356672,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 537.1264230331856,
+              "conns_per_sec": 512.2436743099075,
+              "cpu_percent": null,
+              "rss_kb_before": 0,
+              "rss_kb_after": 0,
+              "rss_hwm_kb": 0,
+              "rss_delta_kb_per_conn": null
+            }
+          ],
+          "median_throughput_mbps": 474.1865527038523,
+          "p95_throughput_mbps": 530.8324360002523,
+          "p99_throughput_mbps": 535.867625626599,
+          "median_conns_per_sec": 452.21953649888263,
+          "median_cpu_percent": null,
+          "median_rss_kb": null,
+          "median_rss_delta_kb_per_conn": null,
+          "errors": 0
+        },
+        "100": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 100,
+              "payload_bytes": 1048576,
+              "seconds": 1.310918205010239,
+              "connections": 268,
+              "bytes": 281018368,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 214.36758367224374,
+              "conns_per_sec": 204.43685881828665,
+              "cpu_percent": null,
+              "rss_kb_before": 0,
+              "rss_kb_after": 0,
+              "rss_hwm_kb": 0,
+              "rss_delta_kb_per_conn": null
+            },
+            {
+              "concurrency": 100,
+              "payload_bytes": 1048576,
+              "seconds": 1.1694337999797426,
+              "connections": 523,
+              "bytes": 548405248,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 468.94937362807514,
+              "conns_per_sec": 447.22497332389366,
+              "cpu_percent": null,
+              "rss_kb_before": 0,
+              "rss_kb_after": 0,
+              "rss_hwm_kb": 0,
+              "rss_delta_kb_per_conn": null
+            },
+            {
+              "concurrency": 100,
+              "payload_bytes": 1048576,
+              "seconds": 1.1357329079764895,
+              "connections": 551,
+              "bytes": 577765376,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 508.71588904594824,
+              "conns_per_sec": 485.14927773089244,
+              "cpu_percent": null,
+              "rss_kb_before": 0,
+              "rss_kb_after": 0,
+              "rss_hwm_kb": 0,
+              "rss_delta_kb_per_conn": null
+            }
+          ],
+          "median_throughput_mbps": 468.94937362807514,
+          "p95_throughput_mbps": 504.73923750416094,
+          "p99_throughput_mbps": 507.9205587375908,
+          "median_conns_per_sec": 447.22497332389366,
+          "median_cpu_percent": null,
+          "median_rss_kb": null,
+          "median_rss_delta_kb_per_conn": null,
+          "errors": 0
+        },
+        "500": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 500,
+              "payload_bytes": 1048576,
+              "seconds": 1.8226336409861688,
+              "connections": 593,
+              "bytes": 621805568,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 341.1577368140538,
+              "conns_per_sec": 325.35337144284614,
+              "cpu_percent": null,
+              "rss_kb_before": 0,
+              "rss_kb_after": 0,
+              "rss_hwm_kb": 0,
+              "rss_delta_kb_per_conn": null
+            },
+            {
+              "concurrency": 500,
+              "payload_bytes": 1048576,
+              "seconds": 1.7013781299756374,
+              "connections": 696,
+              "bytes": 729808896,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 428.9516146598466,
+              "conns_per_sec": 409.0801378820864,
+              "cpu_percent": null,
+              "rss_kb_before": 0,
+              "rss_kb_after": 0,
+              "rss_hwm_kb": 0,
+              "rss_delta_kb_per_conn": null
+            },
+            {
+              "concurrency": 500,
+              "payload_bytes": 1048576,
+              "seconds": 1.749319391004974,
+              "connections": 709,
+              "bytes": 743440384,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 424.98836280143087,
+              "conns_per_sec": 405.30048637526596,
+              "cpu_percent": null,
+              "rss_kb_before": 0,
+              "rss_kb_after": 0,
+              "rss_hwm_kb": 0,
+              "rss_delta_kb_per_conn": null
+            }
+          ],
+          "median_throughput_mbps": 424.98836280143087,
+          "p95_throughput_mbps": 428.555289474005,
+          "p99_throughput_mbps": 428.87234962267826,
+          "median_conns_per_sec": 405.30048637526596,
+          "median_cpu_percent": null,
+          "median_rss_kb": null,
+          "median_rss_delta_kb_per_conn": null,
+          "errors": 0
+        }
+      },
+      "conn_rate": {
+        "concurrency": 10,
+        "repeats": [
+          {
+            "concurrency": 10,
+            "seconds": 1.0016926390235312,
+            "connections": 9753,
+            "errors": 0,
+            "forced_aborts": 0,
+            "conns_per_sec": 9736.519586993678,
+            "cpu_percent": null
+          },
+          {
+            "concurrency": 10,
+            "seconds": 1.0021224419760983,
+            "connections": 9280,
+            "errors": 0,
+            "forced_aborts": 0,
+            "conns_per_sec": 9260.345454095057,
+            "cpu_percent": null
+          },
+          {
+            "concurrency": 10,
+            "seconds": 1.0026591029891279,
+            "connections": 9411,
+            "errors": 0,
+            "forced_aborts": 0,
+            "conns_per_sec": 9386.041548861345,
+            "cpu_percent": null
+          }
+        ],
+        "median_conns_per_sec": 9386.041548861345,
+        "p95_conns_per_sec": 9701.471783180445,
+        "p99_conns_per_sec": 9729.510026231032,
+        "median_cpu_percent": null,
+        "errors": 0
+      },
+      "verification": {
+        "expected_bulk_bytes": 5724176384,
+        "expected_bulk_conns": 5459,
+        "origin_direct_app_bytes": 5724176384,
+        "origin_fallback_app_bytes": 0,
+        "proxy": {
+          "connect_requests": 0,
+          "bytes_client_to_origin": 0,
+          "bytes_origin_to_client": 0
+        },
+        "ok": true,
+        "forced_aborts": 0,
+        "errors": 0
+      },
+      "post_stress": {
+        "settle_seconds": 0.5,
+        "rss_kb": null,
+        "daemon_stats": null
+      }
+    },
+    "direct": {
+      "latency": {
+        "connect": {
+          "samples": 90,
+          "median_ms": 0.0434765,
+          "p95_ms": 0.07051894999999998,
+          "p99_ms": 0.21299474999999993,
+          "note": "connect latency is client-to-listener for transparent groups; upstream probe/fallback time is in TTFB"
+        },
+        "http": {
+          "samples": 90,
+          "connect": {
+            "median_ms": 0.091388,
+            "p95_ms": 0.20911965,
+            "p99_ms": 0.29633493
+          },
+          "ttfb": {
+            "median_ms": 0.6576299999999999,
+            "p95_ms": 1.0483103999999999,
+            "p99_ms": 1.24750598
+          }
+        },
+        "tls": {
+          "samples": 90,
+          "connect": {
+            "median_ms": 0.170658,
+            "p95_ms": 0.2656429,
+            "p99_ms": 0.4615381699999997
+          },
+          "handshake": {
+            "median_ms": 44.0483615,
+            "p95_ms": 45.2115965,
+            "p99_ms": 45.63456457
+          },
+          "ttfb": {
+            "median_ms": 0.233935,
+            "p95_ms": 0.5559790499999998,
+            "p99_ms": 0.8394275099999996
+          }
+        }
+      },
+      "bulk": {
+        "1": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 1,
+              "payload_bytes": 1048576,
+              "seconds": 1.0156409869960044,
+              "connections": 102,
+              "bytes": 106954752,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 105.30763662496892,
+              "conns_per_sec": 100.429188370675,
+              "cpu_percent": 21.661197491714216,
+              "rss_kb_before": 6544,
+              "rss_kb_after": 6548,
+              "rss_hwm_kb": 6548,
+              "rss_delta_kb_per_conn": 4.0
+            },
+            {
+              "concurrency": 1,
+              "payload_bytes": 1048576,
+              "seconds": 1.0110812940110918,
+              "connections": 90,
+              "bytes": 94371840,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 93.33753928491205,
+              "conns_per_sec": 89.01361397258,
+              "cpu_percent": 18.79176294976689,
+              "rss_kb_before": 6548,
+              "rss_kb_after": 6552,
+              "rss_hwm_kb": 6552,
+              "rss_delta_kb_per_conn": 4.0
+            },
+            {
+              "concurrency": 1,
+              "payload_bytes": 1048576,
+              "seconds": 1.0022525230015162,
+              "connections": 79,
+              "bytes": 82837504,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 82.65132997811837,
+              "conns_per_sec": 78.82245061694944,
+              "cpu_percent": 17.959545710191012,
+              "rss_kb_before": 6552,
+              "rss_kb_after": 6552,
+              "rss_hwm_kb": 6552,
+              "rss_delta_kb_per_conn": 0.0
+            }
+          ],
+          "median_throughput_mbps": 93.33753928491205,
+          "p95_throughput_mbps": 104.11062689096323,
+          "p99_throughput_mbps": 105.06823467816778,
+          "median_conns_per_sec": 89.01361397258,
+          "median_cpu_percent": 18.79176294976689,
+          "median_rss_kb": 6552.0,
+          "median_rss_delta_kb_per_conn": 4.0,
+          "errors": 0
+        },
+        "10": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 10,
+              "payload_bytes": 1048576,
+              "seconds": 1.023493493994465,
+              "connections": 582,
+              "bytes": 610271232,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 596.2629323790311,
+              "conns_per_sec": 568.6406444349585,
+              "cpu_percent": 141.6716382183316,
+              "rss_kb_before": 6552,
+              "rss_kb_after": 7048,
+              "rss_hwm_kb": 8348,
+              "rss_delta_kb_per_conn": 49.6
+            },
+            {
+              "concurrency": 10,
+              "payload_bytes": 1048576,
+              "seconds": 1.0184556650056038,
+              "connections": 549,
+              "bytes": 575668224,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 565.2364101650243,
+              "conns_per_sec": 539.0514470720523,
+              "cpu_percent": 136.48114962297862,
+              "rss_kb_before": 7048,
+              "rss_kb_after": 7352,
+              "rss_hwm_kb": 8472,
+              "rss_delta_kb_per_conn": 30.4
+            },
+            {
+              "concurrency": 10,
+              "payload_bytes": 1048576,
+              "seconds": 1.0456319980148692,
+              "connections": 582,
+              "bytes": 610271232,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 583.6386349677507,
+              "conns_per_sec": 556.6011762311465,
+              "cpu_percent": 142.49755199044816,
+              "rss_kb_before": 7352,
+              "rss_kb_after": 7352,
+              "rss_hwm_kb": 8632,
+              "rss_delta_kb_per_conn": 0.0
+            }
+          ],
+          "median_throughput_mbps": 583.6386349677507,
+          "p95_throughput_mbps": 595.0005026379031,
+          "p99_throughput_mbps": 596.0104464308055,
+          "median_conns_per_sec": 556.6011762311465,
+          "median_cpu_percent": 141.6716382183316,
+          "median_rss_kb": 7352.0,
+          "median_rss_delta_kb_per_conn": 30.4,
+          "errors": 0
+        },
+        "100": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 100,
+              "payload_bytes": 1048576,
+              "seconds": 1.1298751940194052,
+              "connections": 496,
+              "bytes": 520093696,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 460.31074826045574,
+              "conns_per_sec": 438.98653818173955,
+              "cpu_percent": 109.7466345454349,
+              "rss_kb_before": 7352,
+              "rss_kb_after": 20452,
+              "rss_hwm_kb": 26108,
+              "rss_delta_kb_per_conn": 131.0
+            },
+            {
+              "concurrency": 100,
+              "payload_bytes": 1048576,
+              "seconds": 1.1111894460045733,
+              "connections": 530,
+              "bytes": 555745280,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 500.1354917455837,
+              "conns_per_sec": 476.96637320097324,
+              "cpu_percent": 125.99111744931368,
+              "rss_kb_before": 20452,
+              "rss_kb_after": 23448,
+              "rss_hwm_kb": 26624,
+              "rss_delta_kb_per_conn": 29.96
+            },
+            {
+              "concurrency": 100,
+              "payload_bytes": 1048576,
+              "seconds": 1.1067563769756816,
+              "connections": 502,
+              "bytes": 526385152,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 475.61067905332345,
+              "conns_per_sec": 453.5776892216906,
+              "cpu_percent": 113.84619291221718,
+              "rss_kb_before": 23448,
+              "rss_kb_after": 17636,
+              "rss_hwm_kb": 27736,
+              "rss_delta_kb_per_conn": -58.12
+            }
+          ],
+          "median_throughput_mbps": 475.61067905332345,
+          "p95_throughput_mbps": 497.68301047635765,
+          "p99_throughput_mbps": 499.6449954917385,
+          "median_conns_per_sec": 453.5776892216906,
+          "median_cpu_percent": 113.84619291221718,
+          "median_rss_kb": 20452.0,
+          "median_rss_delta_kb_per_conn": 29.96,
+          "errors": 0
+        },
+        "500": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 500,
+              "payload_bytes": 1048576,
+              "seconds": 2.45730657200329,
+              "connections": 878,
+              "bytes": 920649728,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 374.6580660668039,
+              "conns_per_sec": 357.30177504234683,
+              "cpu_percent": 92.37756598475254,
+              "rss_kb_before": 17636,
+              "rss_kb_after": 59376,
+              "rss_hwm_kb": 86840,
+              "rss_delta_kb_per_conn": 83.48
+            },
+            {
+              "concurrency": 500,
+              "payload_bytes": 1048576,
+              "seconds": 1.8174858580168802,
+              "connections": 569,
+              "bytes": 596639744,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 328.27751664104477,
+              "conns_per_sec": 313.06983627418975,
+              "cpu_percent": 77.0294851992734,
+              "rss_kb_before": 59376,
+              "rss_kb_after": 73412,
+              "rss_hwm_kb": 99392,
+              "rss_delta_kb_per_conn": 28.072
+            },
+            {
+              "concurrency": 500,
+              "payload_bytes": 1048576,
+              "seconds": 1.749572280998109,
+              "connections": 582,
+              "bytes": 610271232,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 348.81167164573964,
+              "conns_per_sec": 332.65273251127206,
+              "cpu_percent": 78.87642111092018,
+              "rss_kb_before": 73412,
+              "rss_kb_after": 80960,
+              "rss_hwm_kb": 100764,
+              "rss_delta_kb_per_conn": 15.096
+            }
+          ],
+          "median_throughput_mbps": 348.81167164573964,
+          "p95_throughput_mbps": 372.07342662469745,
+          "p99_throughput_mbps": 374.1411381783826,
+          "median_conns_per_sec": 332.65273251127206,
+          "median_cpu_percent": 78.87642111092018,
+          "median_rss_kb": 73412.0,
+          "median_rss_delta_kb_per_conn": 28.072,
+          "errors": 0
+        }
+      },
+      "conn_rate": {
+        "concurrency": 10,
+        "repeats": [
+          {
+            "concurrency": 10,
+            "seconds": 1.0027175520081073,
+            "connections": 6978,
+            "errors": 0,
+            "forced_aborts": 0,
+            "conns_per_sec": 6959.088315573417,
+            "cpu_percent": 119.67477756790055
+          },
+          {
+            "concurrency": 10,
+            "seconds": 1.002140865981346,
+            "connections": 7320,
+            "errors": 0,
+            "forced_aborts": 0,
+            "conns_per_sec": 7304.3623391526835,
+            "cpu_percent": 120.74150861167688
+          },
+          {
+            "concurrency": 10,
+            "seconds": 1.0022100759961177,
+            "connections": 6149,
+            "errors": 0,
+            "forced_aborts": 0,
+            "conns_per_sec": 6135.4402108643535,
+            "cpu_percent": 106.76404335054251
+          }
+        ],
+        "median_conns_per_sec": 6959.088315573417,
+        "p95_conns_per_sec": 7269.834936794757,
+        "p99_conns_per_sec": 7297.456858681098,
+        "median_cpu_percent": 119.67477756790055,
+        "errors": 0
+      },
+      "verification": {
+        "expected_bulk_bytes": 5810159616,
+        "expected_bulk_conns": 5541,
+        "origin_direct_app_bytes": 5810159616,
+        "origin_fallback_app_bytes": 0,
+        "proxy": {
+          "connect_requests": 0,
+          "bytes_client_to_origin": 0,
+          "bytes_origin_to_client": 0
+        },
+        "ok": true,
+        "forced_aborts": 0,
+        "errors": 0
+      },
+      "post_stress": {
+        "settle_seconds": 0.5,
+        "rss_kb": 56960,
+        "daemon_stats": {
+          "accepted": 26261,
+          "non_redirected": 0,
+          "original_dst_errors": 0,
+          "original_dst_expired": 0,
+          "original_dst_rejected": 0,
+          "direct_attempts": 26261,
+          "direct_successes": 26261,
+          "direct_connect_failures": 0,
+          "fallback_attempts": 0,
+          "fallback_successes": 0,
+          "fallback_failures": 0,
+          "cache_hits": 0,
+          "cache_records": 0,
+          "tls_client_hello": 91,
+          "tls_client_hello_timeouts": 0,
+          "tls_malformed": 0,
+          "tls_client_hello_incomplete_eof": 91,
+          "non_tls": 26079,
+          "probe_connect_timeouts": 0,
+          "probe_connect_failures": 0,
+          "probe_rst_or_eof_before_first_byte": 0,
+          "probe_first_byte_timeouts": 0,
+          "first_byte_committed_direct": 91,
+          "retry_allowed": 0,
+          "retry_suppressed_unsafe_replay": 0,
+          "retry_suppressed_buffer_overflow": 0,
+          "retry_suppressed_no_client_hello": 0,
+          "replay_duplicates_prevented": 0,
+          "early_data_buffered_connections": 0,
+          "early_data_expanded": 0,
+          "active_connections": 0,
+          "half_closes": 364,
+          "aborted_conns": 25988,
+          "bytes_client_to_upstream": 5810596514,
+          "bytes_upstream_to_client": 5810603330,
+          "idle_timeouts": 0,
+          "connection_limit_rejections": 0,
+          "http_connect_errors": 0,
+          "http_connect_status_non200": 0,
+          "http_connect_auth_unsupported": 0,
+          "http_connect_timeouts": 0,
+          "http_connect_header_overflow": 0,
+          "relay_errors": 25988,
+          "direct_connect_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              23221,
+              936,
+              493,
+              401,
+              315,
+              397,
+              113,
+              238,
+              133,
+              10,
+              0,
+              4,
+              0
+            ],
+            "count": 26261,
+            "sum_us": 62068009,
+            "avg_us": 2363
+          },
+          "fallback_connect_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "count": 0,
+            "sum_us": 0,
+            "avg_us": 0
+          },
+          "tls_handshake_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              89,
+              1,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "count": 91,
+            "sum_us": 30517,
+            "avg_us": 335
+          },
+          "ttfb_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              9833,
+              7819,
+              3170,
+              1686,
+              564,
+              556,
+              536,
+              503,
+              926,
+              527,
+              46,
+              4,
+              0
+            ],
+            "count": 26170,
+            "sum_us": 447086667,
+            "avg_us": 17083
+          },
+          "relay_duration_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              7213,
+              8822,
+              3597,
+              1043,
+              463,
+              1200,
+              230,
+              275,
+              1118,
+              348,
+              793,
+              1068,
+              0
+            ],
+            "count": 26170,
+            "sum_us": 2347024569,
+            "avg_us": 89683
+          }
+        }
+      }
+    },
+    "fallback": {
+      "latency": {
+        "connect": {
+          "samples": 90,
+          "median_ms": 0.0452925,
+          "p95_ms": 0.05863544999999999,
+          "p99_ms": 0.1536120099999999,
+          "note": "connect latency is client-to-listener for transparent groups; upstream probe/fallback time is in TTFB"
+        },
+        "http": {
+          "samples": 90,
+          "connect": {
+            "median_ms": 0.1000835,
+            "p95_ms": 0.3096646999999999,
+            "p99_ms": 0.39609419999999995
+          },
+          "ttfb": {
+            "median_ms": 0.8558055,
+            "p95_ms": 1.5679654999999997,
+            "p99_ms": 2.1839454
+          }
+        },
+        "tls": {
+          "samples": 90,
+          "connect": {
+            "median_ms": 0.16748,
+            "p95_ms": 0.26173585,
+            "p99_ms": 0.4704324299999999
+          },
+          "handshake": {
+            "median_ms": 44.745447999999996,
+            "p95_ms": 45.79574975,
+            "p99_ms": 46.72493679
+          },
+          "ttfb": {
+            "median_ms": 0.37959,
+            "p95_ms": 0.7306954,
+            "p99_ms": 1.13189276
+          }
+        }
+      },
+      "bulk": {
+        "1": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 1,
+              "payload_bytes": 1048576,
+              "seconds": 1.037189249007497,
+              "connections": 29,
+              "bytes": 30408704,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 29.318375628265116,
+              "conns_per_sec": 27.960181835427395,
+              "cpu_percent": 5.784865207329807,
+              "rss_kb_before": 9060,
+              "rss_kb_after": 9060,
+              "rss_hwm_kb": 10448,
+              "rss_delta_kb_per_conn": 0.0
+            },
+            {
+              "concurrency": 1,
+              "payload_bytes": 1048576,
+              "seconds": 1.030465299001662,
+              "connections": 25,
+              "bytes": 26214400,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 25.43938163215889,
+              "conns_per_sec": 24.260884887846842,
+              "cpu_percent": 4.852176977569369,
+              "rss_kb_before": 9060,
+              "rss_kb_after": 9060,
+              "rss_hwm_kb": 10448,
+              "rss_delta_kb_per_conn": 0.0
+            },
+            {
+              "concurrency": 1,
+              "payload_bytes": 1048576,
+              "seconds": 1.0326749490050133,
+              "connections": 28,
+              "bytes": 29360128,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 28.431141888634567,
+              "conns_per_sec": 27.11404980529267,
+              "cpu_percent": 5.810153529705572,
+              "rss_kb_before": 9060,
+              "rss_kb_after": 9060,
+              "rss_hwm_kb": 10448,
+              "rss_delta_kb_per_conn": 0.0
+            }
+          ],
+          "median_throughput_mbps": 28.431141888634567,
+          "p95_throughput_mbps": 29.22965225430206,
+          "p99_throughput_mbps": 29.300630953472506,
+          "median_conns_per_sec": 27.11404980529267,
+          "median_cpu_percent": 5.784865207329807,
+          "median_rss_kb": 9060.0,
+          "median_rss_delta_kb_per_conn": 0.0,
+          "errors": 0
+        },
+        "10": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 10,
+              "payload_bytes": 1048576,
+              "seconds": 1.0470196040114388,
+              "connections": 273,
+              "bytes": 286261248,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 273.4058148512686,
+              "conns_per_sec": 260.7401035797773,
+              "cpu_percent": 59.21570117929009,
+              "rss_kb_before": 9060,
+              "rss_kb_after": 9248,
+              "rss_hwm_kb": 10448,
+              "rss_delta_kb_per_conn": 18.8
+            },
+            {
+              "concurrency": 10,
+              "payload_bytes": 1048576,
+              "seconds": 1.0446169740171172,
+              "connections": 267,
+              "bytes": 279969792,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 268.011911507971,
+              "conns_per_sec": 255.59607649609657,
+              "cpu_percent": 59.35189791295126,
+              "rss_kb_before": 9248,
+              "rss_kb_after": 9320,
+              "rss_hwm_kb": 10448,
+              "rss_delta_kb_per_conn": 7.2
+            },
+            {
+              "concurrency": 10,
+              "payload_bytes": 1048576,
+              "seconds": 1.0436852120037656,
+              "connections": 275,
+              "bytes": 288358400,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 276.28867084011114,
+              "conns_per_sec": 263.4894092942344,
+              "cpu_percent": 61.32117161756728,
+              "rss_kb_before": 9320,
+              "rss_kb_after": 9216,
+              "rss_hwm_kb": 10448,
+              "rss_delta_kb_per_conn": -10.4
+            }
+          ],
+          "median_throughput_mbps": 273.4058148512686,
+          "p95_throughput_mbps": 276.00038524122687,
+          "p99_throughput_mbps": 276.23101372033426,
+          "median_conns_per_sec": 260.7401035797773,
+          "median_cpu_percent": 59.35189791295126,
+          "median_rss_kb": 9248.0,
+          "median_rss_delta_kb_per_conn": 7.2,
+          "errors": 0
+        },
+        "100": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 100,
+              "payload_bytes": 1048576,
+              "seconds": 1.125287753995508,
+              "connections": 408,
+              "bytes": 427819008,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 380.1863181048248,
+              "conns_per_sec": 362.5739270256279,
+              "cpu_percent": 94.19812809979548,
+              "rss_kb_before": 9216,
+              "rss_kb_after": 18084,
+              "rss_hwm_kb": 26920,
+              "rss_delta_kb_per_conn": 88.68
+            },
+            {
+              "concurrency": 100,
+              "payload_bytes": 1048576,
+              "seconds": 1.1332351130258758,
+              "connections": 421,
+              "bytes": 441450496,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 389.54890377626356,
+              "conns_per_sec": 371.5027845156322,
+              "cpu_percent": 95.30237702538783,
+              "rss_kb_before": 18084,
+              "rss_kb_after": 22924,
+              "rss_hwm_kb": 29548,
+              "rss_delta_kb_per_conn": 48.4
+            },
+            {
+              "concurrency": 100,
+              "payload_bytes": 1048576,
+              "seconds": 1.1321385230112355,
+              "connections": 405,
+              "bytes": 424673280,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 375.1071722835329,
+              "conns_per_sec": 357.7300761065797,
+              "cpu_percent": 93.62811868468506,
+              "rss_kb_before": 22924,
+              "rss_kb_after": 20120,
+              "rss_hwm_kb": 30056,
+              "rss_delta_kb_per_conn": -28.04
+            }
+          ],
+          "median_throughput_mbps": 380.1863181048248,
+          "p95_throughput_mbps": 388.6126452091197,
+          "p99_throughput_mbps": 389.36165206283476,
+          "median_conns_per_sec": 362.5739270256279,
+          "median_cpu_percent": 94.19812809979548,
+          "median_rss_kb": 20120.0,
+          "median_rss_delta_kb_per_conn": 48.4,
+          "errors": 0
+        },
+        "500": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 500,
+              "payload_bytes": 1048576,
+              "seconds": 1.3905057219963055,
+              "connections": 529,
+              "bytes": 554696704,
+              "errors": 53,
+              "forced_aborts": 0,
+              "error_samples": [
+                "recv: ConnectionResetError(104, 'Connection reset by peer')",
+                "send: BrokenPipeError(32, 'Broken pipe')",
+                "send: BrokenPipeError(32, 'Broken pipe')",
+                "send: BrokenPipeError(32, 'Broken pipe')",
+                "send: BrokenPipeError(32, 'Broken pipe')"
+              ],
+              "throughput_mbps": 398.9172394081481,
+              "conns_per_sec": 380.43712559523397,
+              "cpu_percent": 99.24446754658277,
+              "rss_kb_before": 20120,
+              "rss_kb_after": 50428,
+              "rss_hwm_kb": 67208,
+              "rss_delta_kb_per_conn": 60.616
+            },
+            {
+              "concurrency": 500,
+              "payload_bytes": 1048576,
+              "seconds": 1.6430254159786273,
+              "connections": 538,
+              "bytes": 564133888,
+              "errors": 58,
+              "forced_aborts": 0,
+              "error_samples": [
+                "recv: ConnectionResetError(104, 'Connection reset by peer')",
+                "recv: ConnectionResetError(104, 'Connection reset by peer')",
+                "recv: ConnectionResetError(104, 'Connection reset by peer')",
+                "recv: ConnectionResetError(104, 'Connection reset by peer')",
+                "recv: ConnectionResetError(104, 'Connection reset by peer')"
+              ],
+              "throughput_mbps": 343.35067644951044,
+              "conns_per_sec": 327.4447216506104,
+              "cpu_percent": 84.60003031493466,
+              "rss_kb_before": 50428,
+              "rss_kb_after": 51688,
+              "rss_hwm_kb": 81832,
+              "rss_delta_kb_per_conn": 2.52
+            },
+            {
+              "concurrency": 500,
+              "payload_bytes": 1048576,
+              "seconds": 1.9638335090130568,
+              "connections": 621,
+              "bytes": 651165696,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 331.57887010862214,
+              "conns_per_sec": 316.218252285597,
+              "cpu_percent": 83.00092612327263,
+              "rss_kb_before": 51688,
+              "rss_kb_after": 43508,
+              "rss_hwm_kb": 88312,
+              "rss_delta_kb_per_conn": -16.36
+            }
+          ],
+          "median_throughput_mbps": 343.35067644951044,
+          "p95_throughput_mbps": 393.3605831122843,
+          "p99_throughput_mbps": 397.80590814897533,
+          "median_conns_per_sec": 327.4447216506104,
+          "median_cpu_percent": 84.60003031493466,
+          "median_rss_kb": 50428.0,
+          "median_rss_delta_kb_per_conn": 2.52,
+          "errors": 111
+        }
+      },
+      "conn_rate": {
+        "concurrency": 10,
+        "repeats": [
+          {
+            "concurrency": 10,
+            "seconds": 1.0030117869901005,
+            "connections": 4329,
+            "errors": 0,
+            "forced_aborts": 0,
+            "conns_per_sec": 4316.001123965581,
+            "cpu_percent": 123.62765982252992
+          },
+          {
+            "concurrency": 10,
+            "seconds": 1.0023868389835116,
+            "connections": 4158,
+            "errors": 0,
+            "forced_aborts": 0,
+            "conns_per_sec": 4148.099155228829,
+            "cpu_percent": 120.7118801786167
+          },
+          {
+            "concurrency": 10,
+            "seconds": 1.0048586760240141,
+            "connections": 4186,
+            "errors": 0,
+            "forced_aborts": 0,
+            "conns_per_sec": 4165.759922144478,
+            "cpu_percent": 122.40527243759453
+          }
+        ],
+        "median_conns_per_sec": 4165.759922144478,
+        "p95_conns_per_sec": 4300.977003783471,
+        "p99_conns_per_sec": 4312.996299929159,
+        "median_cpu_percent": 122.40527243759453,
+        "errors": 0
+      },
+      "verification": {
+        "expected_bulk_bytes": 4004511744,
+        "expected_bulk_conns": 3819,
+        "origin_direct_app_bytes": 0,
+        "origin_fallback_app_bytes": 4004511744,
+        "proxy": {
+          "connect_requests": 3819,
+          "bytes_client_to_origin": 4004511744,
+          "bytes_origin_to_client": 4004511744
+        },
+        "ok": true,
+        "forced_aborts": 0,
+        "errors": 111
+      },
+      "post_stress": {
+        "settle_seconds": 0.5,
+        "rss_kb": 31368,
+        "daemon_stats": {
+          "accepted": 16916,
+          "non_redirected": 0,
+          "original_dst_errors": 0,
+          "original_dst_expired": 0,
+          "original_dst_rejected": 0,
+          "direct_attempts": 16916,
+          "direct_successes": 24,
+          "direct_connect_failures": 16892,
+          "fallback_attempts": 16892,
+          "fallback_successes": 16765,
+          "fallback_failures": 127,
+          "cache_hits": 0,
+          "cache_records": 0,
+          "tls_client_hello": 0,
+          "tls_client_hello_timeouts": 0,
+          "tls_malformed": 0,
+          "tls_client_hello_incomplete_eof": 0,
+          "non_tls": 24,
+          "probe_connect_timeouts": 0,
+          "probe_connect_failures": 16892,
+          "probe_rst_or_eof_before_first_byte": 0,
+          "probe_first_byte_timeouts": 0,
+          "first_byte_committed_direct": 0,
+          "retry_allowed": 0,
+          "retry_suppressed_unsafe_replay": 0,
+          "retry_suppressed_buffer_overflow": 0,
+          "retry_suppressed_no_client_hello": 0,
+          "replay_duplicates_prevented": 0,
+          "early_data_buffered_connections": 0,
+          "early_data_expanded": 0,
+          "active_connections": 0,
+          "half_closes": 594,
+          "aborted_conns": 16492,
+          "bytes_client_to_upstream": 4004824642,
+          "bytes_upstream_to_client": 4004831462,
+          "idle_timeouts": 0,
+          "connection_limit_rejections": 0,
+          "http_connect_errors": 0,
+          "http_connect_status_non200": 0,
+          "http_connect_auth_unsupported": 0,
+          "http_connect_timeouts": 127,
+          "http_connect_header_overflow": 0,
+          "relay_errors": 16492,
+          "direct_connect_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              14292,
+              583,
+              462,
+              476,
+              291,
+              347,
+              197,
+              159,
+              109,
+              0,
+              0,
+              0,
+              0
+            ],
+            "count": 16916,
+            "sum_us": 44577467,
+            "avg_us": 2635
+          },
+          "fallback_connect_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              4928,
+              6397,
+              2545,
+              756,
+              347,
+              510,
+              343,
+              146,
+              469,
+              308,
+              131,
+              12,
+              0
+            ],
+            "count": 16892,
+            "sum_us": 304740270,
+            "avg_us": 18040
+          },
+          "tls_handshake_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "count": 0,
+            "sum_us": 0,
+            "avg_us": 0
+          },
+          "ttfb_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              62,
+              2670,
+              7952,
+              2964,
+              307,
+              370,
+              331,
+              360,
+              410,
+              663,
+              569,
+              40,
+              0
+            ],
+            "count": 16698,
+            "sum_us": 802620083,
+            "avg_us": 48066
+          },
+          "relay_duration_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              1070,
+              4971,
+              5373,
+              1512,
+              150,
+              40,
+              676,
+              158,
+              737,
+              635,
+              734,
+              733,
+              0
+            ],
+            "count": 16789,
+            "sum_us": 1902150258,
+            "avg_us": 113297
+          }
+        }
+      }
+    },
+    "cached": {
+      "latency": {
+        "connect": {
+          "samples": 90,
+          "median_ms": 0.0453275,
+          "p95_ms": 0.11490014999999995,
+          "p99_ms": 0.16871925,
+          "note": "connect latency is client-to-listener for transparent groups; upstream probe/fallback time is in TTFB"
+        },
+        "http": {
+          "samples": 90,
+          "connect": {
+            "median_ms": 0.1018995,
+            "p95_ms": 0.25693379999999993,
+            "p99_ms": 0.29728135
+          },
+          "ttfb": {
+            "median_ms": 0.8921935,
+            "p95_ms": 2.277525799999998,
+            "p99_ms": 10.032340909999993
+          }
+        },
+        "tls": {
+          "samples": 90,
+          "connect": {
+            "median_ms": 0.169122,
+            "p95_ms": 0.28049909999999995,
+            "p99_ms": 0.34595786999999995
+          },
+          "handshake": {
+            "median_ms": 48.7843225,
+            "p95_ms": 50.32008715,
+            "p99_ms": 51.08403294
+          },
+          "ttfb": {
+            "median_ms": 0.3848275,
+            "p95_ms": 0.8670464499999999,
+            "p99_ms": 0.9922551899999998
+          }
+        }
+      },
+      "bulk": {
+        "1": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 1,
+              "payload_bytes": 1048576,
+              "seconds": 1.0051936120144092,
+              "connections": 32,
+              "bytes": 33554432,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 33.38106370648027,
+              "conns_per_sec": 31.834663111191052,
+              "cpu_percent": 6.963832555573044,
+              "rss_kb_before": 8452,
+              "rss_kb_after": 8456,
+              "rss_hwm_kb": 11084,
+              "rss_delta_kb_per_conn": 4.0
+            },
+            {
+              "concurrency": 1,
+              "payload_bytes": 1048576,
+              "seconds": 1.0031548579863738,
+              "connections": 30,
+              "bytes": 31457280,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 31.35834886265117,
+              "conns_per_sec": 29.90565191521756,
+              "cpu_percent": 5.981130383043512,
+              "rss_kb_before": 8456,
+              "rss_kb_after": 8484,
+              "rss_hwm_kb": 11084,
+              "rss_delta_kb_per_conn": 28.0
+            },
+            {
+              "concurrency": 1,
+              "payload_bytes": 1048576,
+              "seconds": 1.0129351439827587,
+              "connections": 34,
+              "bytes": 35651584,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 35.19631460294839,
+              "conns_per_sec": 33.56582126898612,
+              "cpu_percent": 5.923380223938727,
+              "rss_kb_before": 8484,
+              "rss_kb_after": 8484,
+              "rss_hwm_kb": 11084,
+              "rss_delta_kb_per_conn": 0.0
+            }
+          ],
+          "median_throughput_mbps": 33.38106370648027,
+          "p95_throughput_mbps": 35.01478951330158,
+          "p99_throughput_mbps": 35.160009585019026,
+          "median_conns_per_sec": 31.834663111191052,
+          "median_cpu_percent": 5.981130383043512,
+          "median_rss_kb": 8484.0,
+          "median_rss_delta_kb_per_conn": 4.0,
+          "errors": 0
+        },
+        "10": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 10,
+              "payload_bytes": 1048576,
+              "seconds": 1.0472706720174756,
+              "connections": 262,
+              "bytes": 274726912,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 262.3265592559396,
+              "conns_per_sec": 250.17410207361183,
+              "cpu_percent": 54.42719014578577,
+              "rss_kb_before": 8484,
+              "rss_kb_after": 8500,
+              "rss_hwm_kb": 11084,
+              "rss_delta_kb_per_conn": 1.6
+            },
+            {
+              "concurrency": 10,
+              "payload_bytes": 1048576,
+              "seconds": 1.0514810089953244,
+              "connections": 247,
+              "bytes": 258998272,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 246.31759374091718,
+              "conns_per_sec": 234.9067628297016,
+              "cpu_percent": 58.96445058883199,
+              "rss_kb_before": 8500,
+              "rss_kb_after": 8496,
+              "rss_hwm_kb": 11084,
+              "rss_delta_kb_per_conn": -0.4
+            },
+            {
+              "concurrency": 10,
+              "payload_bytes": 1048576,
+              "seconds": 1.0274269479850773,
+              "connections": 238,
+              "bytes": 249561088,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 242.89910683131578,
+              "conns_per_sec": 231.64663966304377,
+              "cpu_percent": 53.531786476753815,
+              "rss_kb_before": 8496,
+              "rss_kb_after": 8692,
+              "rss_hwm_kb": 11084,
+              "rss_delta_kb_per_conn": 19.6
+            }
+          ],
+          "median_throughput_mbps": 246.31759374091718,
+          "p95_throughput_mbps": 260.72566270443735,
+          "p99_throughput_mbps": 262.0063799456392,
+          "median_conns_per_sec": 234.9067628297016,
+          "median_cpu_percent": 54.42719014578577,
+          "median_rss_kb": 8500.0,
+          "median_rss_delta_kb_per_conn": 1.6,
+          "errors": 0
+        },
+        "100": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 100,
+              "payload_bytes": 1048576,
+              "seconds": 1.1519804139970802,
+              "connections": 416,
+              "bytes": 436207616,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 378.65888230379727,
+              "conns_per_sec": 361.1172507322285,
+              "cpu_percent": 94.61966425435796,
+              "rss_kb_before": 8692,
+              "rss_kb_after": 15744,
+              "rss_hwm_kb": 26768,
+              "rss_delta_kb_per_conn": 70.52
+            },
+            {
+              "concurrency": 100,
+              "payload_bytes": 1048576,
+              "seconds": 1.1565931079967413,
+              "connections": 413,
+              "bytes": 433061888,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 374.42890244269046,
+              "conns_per_sec": 357.08322757977527,
+              "cpu_percent": 92.51308801703621,
+              "rss_kb_before": 15744,
+              "rss_kb_after": 22376,
+              "rss_hwm_kb": 27612,
+              "rss_delta_kb_per_conn": 66.32
+            },
+            {
+              "concurrency": 100,
+              "payload_bytes": 1048576,
+              "seconds": 1.1698763750027865,
+              "connections": 388,
+              "bytes": 406847488,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 347.7696418982997,
+              "conns_per_sec": 331.6589755042073,
+              "cpu_percent": 82.91474387605182,
+              "rss_kb_before": 22376,
+              "rss_kb_after": 22436,
+              "rss_hwm_kb": 28888,
+              "rss_delta_kb_per_conn": 0.6
+            }
+          ],
+          "median_throughput_mbps": 374.42890244269046,
+          "p95_throughput_mbps": 378.2358843176866,
+          "p99_throughput_mbps": 378.57428270657516,
+          "median_conns_per_sec": 357.08322757977527,
+          "median_cpu_percent": 92.51308801703621,
+          "median_rss_kb": 22376.0,
+          "median_rss_delta_kb_per_conn": 66.32,
+          "errors": 0
+        },
+        "500": {
+          "payload_bytes": 1048576,
+          "repeats": [
+            {
+              "concurrency": 500,
+              "payload_bytes": 1048576,
+              "seconds": 2.5038880379870534,
+              "connections": 752,
+              "bytes": 788529152,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 314.9218894922798,
+              "conns_per_sec": 300.3329176829145,
+              "cpu_percent": 90.25962685683334,
+              "rss_kb_before": 22436,
+              "rss_kb_after": 32132,
+              "rss_hwm_kb": 84728,
+              "rss_delta_kb_per_conn": 19.392
+            },
+            {
+              "concurrency": 500,
+              "payload_bytes": 1048576,
+              "seconds": 1.8557760950061493,
+              "connections": 571,
+              "bytes": 598736896,
+              "errors": 80,
+              "forced_aborts": 0,
+              "error_samples": [
+                "recv: ConnectionResetError(104, 'Connection reset by peer')",
+                "recv: ConnectionResetError(104, 'Connection reset by peer')",
+                "recv: ConnectionResetError(104, 'Connection reset by peer')",
+                "recv: ConnectionResetError(104, 'Connection reset by peer')",
+                "recv: ConnectionResetError(104, 'Connection reset by peer')"
+              ],
+              "throughput_mbps": 322.6342324438747,
+              "conns_per_sec": 307.68798107516733,
+              "cpu_percent": 74.90127735455036,
+              "rss_kb_before": 32132,
+              "rss_kb_after": 43240,
+              "rss_hwm_kb": 84728,
+              "rss_delta_kb_per_conn": 22.216
+            },
+            {
+              "concurrency": 500,
+              "payload_bytes": 1048576,
+              "seconds": 2.2915548480232246,
+              "connections": 587,
+              "bytes": 615514112,
+              "errors": 0,
+              "forced_aborts": 0,
+              "error_samples": [],
+              "throughput_mbps": 268.6010821564947,
+              "conns_per_sec": 256.1579534115741,
+              "cpu_percent": 68.51243387669018,
+              "rss_kb_before": 43240,
+              "rss_kb_after": 59456,
+              "rss_hwm_kb": 84728,
+              "rss_delta_kb_per_conn": 32.432
+            }
+          ],
+          "median_throughput_mbps": 314.9218894922798,
+          "p95_throughput_mbps": 321.8629981487152,
+          "p99_throughput_mbps": 322.4799855848428,
+          "median_conns_per_sec": 300.3329176829145,
+          "median_cpu_percent": 74.90127735455036,
+          "median_rss_kb": 43240.0,
+          "median_rss_delta_kb_per_conn": 22.216,
+          "errors": 80
+        }
+      },
+      "conn_rate": {
+        "concurrency": 10,
+        "repeats": [
+          {
+            "concurrency": 10,
+            "seconds": 1.0031309239857364,
+            "connections": 3393,
+            "errors": 0,
+            "forced_aborts": 0,
+            "conns_per_sec": 3382.409931615512,
+            "cpu_percent": 85.73158093690952
+          },
+          {
+            "concurrency": 10,
+            "seconds": 1.0033402359986212,
+            "connections": 4124,
+            "errors": 0,
+            "forced_aborts": 0,
+            "conns_per_sec": 4110.270725757745,
+            "cpu_percent": 101.66043017150581
+          },
+          {
+            "concurrency": 10,
+            "seconds": 1.0054667049844284,
+            "connections": 4426,
+            "errors": 0,
+            "forced_aborts": 0,
+            "conns_per_sec": 4401.935914992377,
+            "cpu_percent": 111.39105794829334
+          }
+        ],
+        "median_conns_per_sec": 4110.270725757745,
+        "p95_conns_per_sec": 4372.769396068914,
+        "p99_conns_per_sec": 4396.102611207684,
+        "median_cpu_percent": 101.66043017150581,
+        "errors": 0
+      },
+      "verification": {
+        "expected_bulk_bytes": 4162846720,
+        "expected_bulk_conns": 3970,
+        "origin_direct_app_bytes": 0,
+        "origin_fallback_app_bytes": 4162846720,
+        "proxy": {
+          "connect_requests": 3970,
+          "bytes_client_to_origin": 4162846720,
+          "bytes_origin_to_client": 4162846720
+        },
+        "ok": true,
+        "forced_aborts": 0,
+        "errors": 80
+      },
+      "post_stress": {
+        "settle_seconds": 0.5,
+        "rss_kb": 36908,
+        "daemon_stats": {
+          "accepted": 16285,
+          "non_redirected": 0,
+          "original_dst_errors": 0,
+          "original_dst_expired": 0,
+          "original_dst_rejected": 0,
+          "direct_attempts": 26,
+          "direct_successes": 0,
+          "direct_connect_failures": 26,
+          "fallback_attempts": 16285,
+          "fallback_successes": 16189,
+          "fallback_failures": 96,
+          "cache_hits": 16259,
+          "cache_records": 26,
+          "tls_client_hello": 0,
+          "tls_client_hello_timeouts": 0,
+          "tls_malformed": 0,
+          "tls_client_hello_incomplete_eof": 0,
+          "non_tls": 0,
+          "probe_connect_timeouts": 0,
+          "probe_connect_failures": 26,
+          "probe_rst_or_eof_before_first_byte": 0,
+          "probe_first_byte_timeouts": 0,
+          "first_byte_committed_direct": 0,
+          "retry_allowed": 0,
+          "retry_suppressed_unsafe_replay": 0,
+          "retry_suppressed_buffer_overflow": 0,
+          "retry_suppressed_no_client_hello": 0,
+          "replay_duplicates_prevented": 0,
+          "early_data_buffered_connections": 0,
+          "early_data_expanded": 0,
+          "active_connections": 0,
+          "half_closes": 552,
+          "aborted_conns": 15913,
+          "bytes_client_to_upstream": 4163148766,
+          "bytes_upstream_to_client": 4163155659,
+          "idle_timeouts": 0,
+          "connection_limit_rejections": 0,
+          "http_connect_errors": 0,
+          "http_connect_status_non200": 0,
+          "http_connect_auth_unsupported": 0,
+          "http_connect_timeouts": 96,
+          "http_connect_header_overflow": 0,
+          "relay_errors": 15913,
+          "direct_connect_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              3,
+              0,
+              0,
+              0,
+              0,
+              10,
+              2,
+              10,
+              1,
+              0,
+              0,
+              0,
+              0
+            ],
+            "count": 26,
+            "sum_us": 1292400,
+            "avg_us": 49707
+          },
+          "fallback_connect_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              3868,
+              5815,
+              2969,
+              882,
+              300,
+              384,
+              376,
+              408,
+              516,
+              363,
+              180,
+              224,
+              0
+            ],
+            "count": 16285,
+            "sum_us": 630323710,
+            "avg_us": 38705
+          },
+          "tls_handshake_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "count": 0,
+            "sum_us": 0,
+            "avg_us": 0
+          },
+          "ttfb_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              126,
+              2812,
+              6695,
+              2989,
+              374,
+              344,
+              340,
+              446,
+              475,
+              607,
+              652,
+              238,
+              0
+            ],
+            "count": 16098,
+            "sum_us": 1098112953,
+            "avg_us": 68214
+          },
+          "relay_duration_latency": {
+            "bucket_bounds_us": [
+              500,
+              1000,
+              2000,
+              5000,
+              10000,
+              25000,
+              50000,
+              100000,
+              250000,
+              500000,
+              1000000,
+              5000000
+            ],
+            "buckets": [
+              886,
+              4086,
+              5107,
+              1994,
+              189,
+              115,
+              545,
+              199,
+              707,
+              675,
+              830,
+              856,
+              0
+            ],
+            "count": 16189,
+            "sum_us": 2230518504,
+            "avg_us": 137779
+          }
+        }
+      }
+    }
+  }
+}

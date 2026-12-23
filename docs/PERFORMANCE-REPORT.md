@@ -1,10 +1,30 @@
 # Performance Report — shadowpass stage 1
 
+Reproduce (release binaries must exist first; all traffic stays inside a rootless netns):
+
+```sh
+RUSTC_WRAPPER=$HOME/.local/bin/sccache cargo build --workspace --release
+bash scripts/perf-netns.sh --repeats 3 --latency-samples 30 \
+  --bulk-seconds 1.0 --conn-seconds 1.0 --concurrency 1,10,100,500
+# harness writes ~/.cache/shadowpass/perf-results.json
+```
+
+The raw machine-readable result of the final run is committed, sanitized, at
+`experiments/evidence/perf-results-stage1.json`; the harness validates byte
+accounting before writing it. Final-run summary line:
+
+```text
+baseline bulk1=233.2MB/s bulk100=468.9MB/s http_p95=2.14ms tls_p95=0.68ms verify=True
+direct   bulk1=93.3MB/s  bulk100=475.6MB/s http_p95=1.05ms tls_p95=0.56ms verify=True
+fallback bulk1=28.4MB/s  bulk100=380.2MB/s http_p95=1.57ms tls_p95=0.73ms verify=True
+cached   bulk1=33.4MB/s  bulk100=374.4MB/s http_p95=2.28ms tls_p95=0.87ms verify=True
+```
+
 ## 1. Environment and methodology
 
 | Item | Value |
 | --- | --- |
-| cpu_model | AMD Ryzen 5 4500U with Radeon Graphics |
+| cpu_model | AMD Ryzen 5 4500U with Radeon Graphics (6 cores) |
 | mem_total | 15706424 kB |
 | kernel | 6.6.0-amd64-desktop |
 | machine | x86_64 |
@@ -12,124 +32,257 @@
 | cargo | cargo 1.103.0-nightly (27b02cce6 2026-12-18) |
 | python | 3.12.13 |
 | nft | nftables v1.1.3 (Commodore Bullmoose #4) |
-| curl | curl 8.14.1 (x86_64-pc-linux-gnu) libcurl/8.14.1 OpenSSL/3.2.4 zlib/1.3.2 brotli/1.1.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.2 libssh2/1.11.1 nghttp2/1.59.0 librtmp/2.3 OpenLDAP/2.5.13 |
-| topology | root netns (client + daemon + mock proxy) <-> veth 198.51.100.0/24 <-> peer netns (mock origins); listener 127.0.0.1:17890 |
-| repeats | 3 |
-| latency samples per repeat | 30 (total 90 samples per metric per group) |
-| bulk/conn duration | 1.0 s / 1.0 s |
-| bulk payload | 1048576 bytes (conc 1/10/100), 1048576 bytes (conc 500), 1 MiB echo payload |
+| curl | 8.14.1 |
+| topology | root netns (client + daemon + mock proxy) <-> veth `198.51.100.0/24` <-> peer netns (mock origins); listener `127.0.0.1:17890`, proxy `127.0.0.1:17891` |
+| repeats | 3 independent repeats per metric (median/p95/p99 across repeats for bulk/rate; latency percentiles over 90 samples/group) |
+| latency samples | 30 per repeat, total 90 per metric per group |
+| bulk/conn duration | 1.0 s timed window, then graceful drain (join deadline 20 s); client close uses RST suppression to release ports |
+| bulk payload | 1048576 bytes (conc 1/10/100/500) |
 | warmup | one warmup request per target before latency/bulk; cached group prewarms all three targets |
+| probe timeouts | connect 5000 ms, ClientHello 1000 ms, first byte 2000 ms; cache TTL 60 s |
 
-Build: `cargo build --workspace --release` (release profile `lto = "thin"`, `RUSTC_WRAPPER=$HOME/.local/bin/sccache`).
+Build: `RUSTC_WRAPPER=$HOME/.local/bin/sccache cargo build --workspace --release`
+(`lto = "thin"`). Test topology is rootless `unshare -Urn`: root netns has
+the Python client, shadowpass daemon and mock proxy; a veth pair connects to a
+peer netns with mock origins on `198.51.100.10/.20/.30` (documentation range,
+no public traffic). Baseline bypasses listener/nftables; direct is OUTPUT nat
+REDIRECT to the listener then a marked direct connect to the same origin;
+fallback targets `.30` where direct connect fails and the daemon uses HTTP
+CONNECT via the mock proxy mapped to `.20`; cached uses the same fallback path
+with the failure cache prewarmed (cache hit skips the direct probe).
 
-Test topology (all traffic is local; no public internet traffic):
+CPU% is the daemon process (all threads) CPU time from
+`/proc/<pid>/task/*/stat` divided by elapsed seconds of the repeat (100% = one
+core). Derived columns use per-repeat values and the median:
+`cpu_time_s = cpu_percent * elapsed_s / 100`;
+`CPU ms per connection = cpu_time_s / completed_connections * 1000`;
+`CPU ms per Gbit = cpu_time_s / (bytes * 8 / elapsed_s / 1e9) * 1000`.
+RSS comes from `/proc/<pid>/status` `VmRSS`/`VmHWM`; per-connection RSS delta
+is the change across the timed window divided by concurrency (approximate).
+Post-stress RSS is sampled 0.5 s after the last phase, together with the
+daemon `stats` snapshot.
 
-- Root network namespace: Python benchmark client, shadowpass daemon (listener `127.0.0.1:17890`), and mock HTTP CONNECT proxy (`127.0.0.1:17891`).
-- `veth` pair `198.51.100.1/24` (root) ↔ peer netns with mock origins on `198.51.100.10`, `.20`, `.30`; IPv4 and IPv6 document ranges only.
-- Baseline: client connects directly to origins on `198.51.100.10` (no daemon, no nftables).
-- Direct: client connects to `198.51.100.10`, captured by nftables OUTPUT nat REDIRECT to the daemon listener; daemon probes direct to the same origin with `SO_MARK=0x5350` (nft bypass).
-- Fallback: client connects to `198.51.100.30` (no local origin), direct TCP connect fails quickly; daemon dials the mock HTTP CONNECT proxy, proxy maps `.30` to peer origin `198.51.100.20`.
-- Cached fallback: same as fallback with failure cache enabled (`reset_ttl_seconds = 60`) and prewarmed for all three target ports, so cache hits skip the direct probe.
-- Probe timeouts in the perf config: connect 5000 ms, ClientHello 1000 ms, server first byte 2000 ms; capture ports 18080/18081/18444; capture CIDR `198.51.100.0/24`; max ClientHello 16384 bytes; max early data 4096 bytes.
+## 2. Latency (all values in ms, 90 samples/group)
 
-Metrics: throughput = echoed payload bytes / elapsed seconds (including graceful drain after the timed window); connection rate = completed echo connections/second over 10 workers; latency percentiles are computed over all 90 samples per metric per group (median, p95, p99). CPU% = process CPU (sum of threads) / elapsed, sampled from `/proc/<pid>/task/*/stat`; RSS from `/proc/<pid>/status` (`VmRSS`, high-water `VmHWM`); per-connection RSS delta = (RSS after − RSS before) / completed connections (approximate, dominated by allocator/peak effects at low concurrency).
+| Group | Connect med | Connect p95 | Connect p99 | HTTP connect med | HTTP connect p95 | HTTP TTFB med | HTTP TTFB p95 | HTTP TTFB p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 0.044 | 0.283 | 0.758 | 0.100 | 0.387 | 0.693 | 2.137 | 2.922 |
+| direct | 0.043 | 0.071 | 0.213 | 0.091 | 0.209 | 0.658 | 1.048 | 1.248 |
+| fallback | 0.045 | 0.059 | 0.154 | 0.100 | 0.310 | 0.856 | 1.568 | 2.184 |
+| cached | 0.045 | 0.115 | 0.169 | 0.102 | 0.257 | 0.892 | 2.278 | 10.032 |
 
-Limitations:
+| Group | TLS connect med | TLS connect p95 | TLS handshake med | TLS handshake p95 | TLS handshake p99 | TLS TTFB med | TLS TTFB p95 | TLS TTFB p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 0.222 | 0.390 | 44.602 | 46.663 | 48.293 | 0.133 | 0.684 | 1.144 |
+| direct | 0.171 | 0.266 | 44.048 | 45.212 | 45.635 | 0.234 | 0.556 | 0.839 |
+| fallback | 0.167 | 0.262 | 44.745 | 45.796 | 46.725 | 0.380 | 0.731 | 1.132 |
+| cached | 0.169 | 0.280 | 48.784 | 50.320 | 51.084 | 0.385 | 0.867 | 0.992 |
 
-- Loopback REDIRECT + veth peer topology is not internet performance; absolute throughput and latency numbers are not comparable to WAN measurements.
-- The client is a multi-threaded Python benchmark process sharing the machine with the daemon, mock proxy, and mock origins; at 100–500 concurrency the client and kernel network stack are part of the bottleneck.
-- Concurrency 500 is resource-heavy on this 6-core/15 GB machine; two runs in the 500-bulk groups reported connection resets (see §5). All byte-accounting checks for completed connections still passed exactly.
-- Each benchmark group ran once in sequence; system load and kernel scheduling noise is visible between runs (especially p95/p99 at low sample counts).
+Connect is client-to-listener for transparent groups; upstream probe/fallback
+time is folded into TTFB. TLS handshake is the self-signed TLS origin
+handshake on the proxied stream (mock local origin). The daemon's own latency
+histograms in the post-stress stats also expose `direct_connect_latency`,
+`fallback_connect_latency`, `tls_handshake_latency`, `ttfb_latency` and
+`relay_duration_latency` with bucket bounds and sums for ongoing monitoring.
 
-## 2. Latency (all values in ms)
+## 3. Bulk throughput (1 MiB echo payload)
 
-| Group | Connect median | Connect p95 | Connect p99 | HTTP TTFB median | HTTP TTFB p95 | HTTP TTFB p99 | TLS handshake median | TLS TTFB median | TLS TTFB p95 | TLS TTFB p99 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| baseline | 0.04 | 0.12 | 0.29 | 1.50 | 5.92 | 7.50 | 46.15 | 0.20 | 1.58 | 2.33 |
-| direct | 0.05 | 0.18 | 0.60 | 1.42 | 3.52 | 5.42 | 45.98 | 0.34 | 1.68 | 3.92 |
-| fallback | 0.05 | 0.40 | 1.68 | 1.84 | 6.55 | 15.34 | 47.34 | 0.59 | 2.04 | 5.30 |
-| cached | 0.05 | 0.25 | 0.78 | 1.84 | 6.35 | 9.00 | 48.51 | 0.68 | 4.97 | 11.45 |
-
-TLS handshake rows are the TLS origin handshake time (client-observed TLS handshake around the proxied stream); connect is client-to-listener connect for transparent groups. Additional per-stage numbers (HTTP/TLS connect medians and p95s) are present in `docs/` evidence JSON (`~/.cache/shadowpass/perf-results.json`, not committed).
-
-## 3. Bulk throughput (echo payload 1 MiB)
-
-| Group | Conc | Throughput median (MB/s) | p95 | p99 | Connections/s median | CPU% median | RSS median (KB) | RSS delta/conn (KB) | Errors |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| baseline | 1 | 169.8 | 192.8 | 194.8 | 162.0 | n/a | n/a | n/a | 0 |
-| baseline | 10 | 361.4 | 366.6 | 367.0 | 344.7 | n/a | n/a | n/a | 0 |
-| baseline | 100 | 193.7 | 230.7 | 234.0 | 184.8 | n/a | n/a | n/a | 0 |
-| baseline | 500 | 176.9 | 179.9 | 180.1 | 168.7 | n/a | n/a | n/a | 0 |
-| direct | 1 | 92.2 | 124.5 | 127.3 | 87.9 | 23.0% | 6896 | 0.00 | 0 |
-| direct | 10 | 220.0 | 278.9 | 284.1 | 209.8 | 82.8% | 7300 | -4.80 | 0 |
-| direct | 100 | 249.5 | 250.4 | 250.5 | 237.9 | 71.9% | 21044 | 19.76 | 0 |
-| direct | 500 | 158.6 | 172.2 | 173.4 | 151.3 | 42.1% | 69736 | 44.14 | 0 |
-| fallback | 1 | 29.2 | 29.3 | 29.3 | 27.8 | 6.8% | 8848 | 0.00 | 0 |
-| fallback | 10 | 182.7 | 186.7 | 187.0 | 174.2 | 51.4% | 9016 | 10.80 | 0 |
-| fallback | 100 | 205.5 | 208.6 | 208.9 | 195.9 | 56.7% | 15380 | 15.80 | 0 |
-| fallback | 500 | 165.7 | 183.9 | 185.5 | 158.1 | 46.1% | 34996 | 11.46 | 2 |
-| cached | 1 | 29.7 | 32.6 | 32.8 | 28.3 | 7.6% | 10548 | 0.00 | 0 |
-| cached | 10 | 152.1 | 152.8 | 152.8 | 145.0 | 38.6% | 9984 | 0.00 | 0 |
-| cached | 100 | 164.2 | 167.0 | 167.2 | 156.6 | 44.0% | 20392 | 57.76 | 0 |
-| cached | 500 | 168.8 | 179.1 | 180.0 | 160.9 | 44.9% | 39396 | 17.10 | 75 |
+| Group | Conc | Throughput median (MB/s) | p95 | p99 | Conn/s median | CPU% median | CPU ms/conn | CPU ms/Gbit | RSS median (KB) | RSS delta/conn (KB) | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 1 | 233.2 | 250.4 | 252.0 | 222.4 | n/a | n/a | n/a | n/a | n/a | 0 |
+| baseline | 10 | 474.2 | 530.8 | 535.9 | 452.2 | n/a | n/a | n/a | n/a | n/a | 0 |
+| baseline | 100 | 468.9 | 504.7 | 507.9 | 447.2 | n/a | n/a | n/a | n/a | n/a | 0 |
+| baseline | 500 | 425.0 | 428.6 | 428.9 | 405.3 | n/a | n/a | n/a | n/a | n/a | 0 |
+| direct | 1 | 93.3 | 104.1 | 105.1 | 89.0 | 18.79% | 2.157 | 261.1 | 6552 | 4.0 | 0 |
+| direct | 10 | 583.6 | 595.0 | 596.0 | 556.6 | 141.67% | 2.532 | 307.4 | 7352 | 30.4 | 0 |
+| direct | 100 | 475.6 | 497.7 | 499.6 | 453.6 | 113.85% | 2.510 | 336.7 | 20452 | 29.96 | 0 |
+| direct | 500 | 348.8 | 372.1 | 374.1 | 332.7 | 78.88% | 2.460 | 533.1 | 73412 | 28.07 | 0 |
+| fallback | 1 | 28.4 | 29.2 | 29.3 | 27.1 | 5.78% | 2.069 | 255.8 | 9060 | 0.0 | 0 |
+| fallback | 10 | 273.4 | 276.0 | 276.2 | 260.7 | 59.35% | 2.322 | 289.2 | 9248 | 7.2 | 0 |
+| fallback | 100 | 380.2 | 388.6 | 389.4 | 362.6 | 94.20% | 2.598 | 348.5 | 20120 | 48.4 | 0 |
+| fallback | 500 | 343.4 | 393.4 | 397.8 | 327.4 | 84.60% | 2.609 | 506.0 | 50428 | 2.52 | 111 |
+| cached | 1 | 33.4 | 35.0 | 35.2 | 31.8 | 5.98% | 2.000 | 239.2 | 8484 | 4.0 | 0 |
+| cached | 10 | 246.3 | 260.7 | 262.0 | 234.9 | 54.43% | 2.311 | 283.0 | 8500 | 1.6 | 0 |
+| cached | 100 | 374.4 | 378.2 | 378.6 | 357.1 | 92.51% | 2.591 | 357.2 | 22376 | 66.32 | 0 |
+| cached | 500 | 314.9 | 321.9 | 322.5 | 300.3 | 74.90% | 2.675 | 730.6 | 43240 | 22.22 | 80 |
 
 ## 4. Connection rate (new connections/s, 10 workers, tiny echo)
 
-| Group | Median conns/s | p95 | p99 | CPU% median | Errors |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| baseline | 5233.1 | 5738.8 | 5783.7 | n/a | 0 |
-| direct | 2885.8 | 3263.6 | 3297.2 | 62.2% | 0 |
-| fallback | 1789.7 | 1809.1 | 1810.8 | 64.1% | 0 |
-| cached | 1957.2 | 1995.3 | 1998.7 | 58.8% | 0 |
+| Group | Median conns/s | p95 | p99 | CPU% median | CPU ms/conn | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 9386.0 | 9701.5 | 9729.5 | n/a | n/a | 0 |
+| direct | 6959.1 | 7269.8 | 7297.5 | 119.67% | 0.172 | 0 |
+| fallback | 4165.8 | 4301.0 | 4313.0 | 122.41% | 0.291 | 0 |
+| cached | 4110.3 | 4372.8 | 4396.1 | 101.66% | 0.253 | 0 |
 
-## 5. Byte accounting / duplicate and loss verification
+## 5. Post-stress RSS and resource stability
+
+Sampled 0.5 s after all bulk and connection-rate phases, then daemon stats
+were read over the control socket:
+
+| Group | RSS after stress (KB) | Peak bulk RSS median (KB) | Active connections after stress |
+| --- | ---: | ---: | ---: |
+| baseline | n/a | n/a | n/a |
+| direct | 56960 | 73412 (conc 500) | 0 |
+| fallback | 31368 | 50428 (conc 500) | 0 |
+| cached | 36908 | 43240 (conc 500) | 0 |
+
+RSS rises with concurrency (per-connection buffers/tasks) and falls back
+partly after load stops; no monotonic leak is visible, and active connections
+return to 0 in every group. Per-connection RSS deltas in §3 stay in the tens
+of KB range at high concurrency.
+
+## 6. Byte accounting / duplicate and loss verification
 
 | Group | Expected bulk bytes | Origin direct bytes | Origin fallback bytes | Proxy CONNECT requests | Proxy c2o bytes | Proxy o2c bytes | Errors | Forced aborts | OK |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| baseline | 4070572032 | 4070572032 | 0 | 0 | 0 | 0 | 0 | 0 | True |
-| direct | 3748659200 | 3748659200 | 0 | 0 | 0 | 0 | 0 | 0 | True |
-| fallback | 3221225472 | 0 | 3221225472 | 3072 | 3221225472 | 3221225472 | 2 | 0 | True |
-| cached | 2818572288 | 0 | 2818572288 | 2688 | 2818572288 | 2818572288 | 75 | 0 | True |
+| baseline | 5724176384 | 5724176384 | 0 | 0 | 0 | 0 | 0 | 0 | True |
+| direct | 5810159616 | 5810159616 | 0 | 0 | 0 | 0 | 0 | 0 | True |
+| fallback | 4004511744 | 0 | 4004511744 | 3819 | 4004511744 | 4004511744 | 111 | 0 | True |
+| cached | 4162846720 | 0 | 4162846720 | 3970 | 4162846720 | 4162846720 | 80 | 0 | True |
 
-Interpretation:
+Every completed bulk connection delivered exactly the expected application
+bytes: expected bytes == origin application bytes == proxy tunnel bytes for
+fallback paths (and proxy CONNECT count == completed connection count).
+Baseline and direct used zero proxy CONNECT requests and zero fallback bytes.
+No forced aborts occurred. Failed concurrency-500 attempts are excluded from
+the byte totals, so the exact match covers the completed set.
 
-- Every completed bulk connection delivered exactly the expected number of application bytes; there is no duplication and no loss in the completed set (expected bytes == origin application bytes == proxy tunnel bytes where the fallback path is used).
-- Baseline and direct groups used the direct origin path only (0 proxy CONNECT requests, 0 fallback bytes). Direct group had no fallback contamination under the final probe timeouts.
-- Fallback and cached groups used the mock CONNECT proxy for every connection (CONNECT count == connection count == expected fallback connections); proxy c2o/o2c bytes match origin bytes exactly.
-- Concurrency-500 runs: fallback bulk repeats reported 0, 0, 2 client `Connection reset by peer` errors (1666 completed connections); cached bulk repeats reported 0, 59, 16 resets (1525 completed connections). All other bulk runs and all connection-rate runs had 0 errors. No forced aborts occurred; the reset connections are excluded from byte totals and are an observed high-concurrency stability caveat (see SELF-REVIEW / TEST-REPORT).
+### Concurrency-500 reset side analysis
 
-## 6. Targets and analysis
+Final run: fallback conc 500 had 111 errors and cached conc 500 had 80 client
+errors (`recv ConnectionResetError(104)` / some `send BrokenPipeError`
+samples), while all lower-concurrency bulk groups and all connection-rate
+runs had 0 errors. Daemon post-stress stats identify the side:
+
+- fallback: `http_connect_timeouts=127`, `fallback_failures=127`; cached:
+  `http_connect_timeouts=96`, `fallback_failures=96`.
+- Proxy counters exactly match completed connections/bytes (3819 requests and
+  3970 requests respectively), so failed attempts did not complete a proxy
+  tunnel and did not add partial proxy bytes.
+- All failures occurred in the fallback CONNECT path while the daemon waited
+  for the mock proxy HTTP CONNECT response (`upstream.response_timeout_ms =
+  1500`); the daemon closed the session and the client observed peer reset
+  during send/recv. The mock proxy is a single Tokio process sharing the root
+  netns with the daemon and client; under 500 concurrent echo streams, accept
+  and scheduling delay is the likely trigger. This is a daemon-side timeout
+  close (HTTP CONNECT response timeout), not an origin-side data-loss event,
+  and did not duplicate bytes.
+
+## 7. Target analysis
 
 ### Target: direct throughput ≥ 90% of baseline
 
-- Concurrency 1: direct 92.2 MB/s vs baseline 169.8 MB/s = 54.3% of baseline.
-- Concurrency 10: direct 220.0 MB/s vs baseline 361.4 MB/s = 60.9% of baseline.
-- Concurrency 100: direct 249.5 MB/s vs baseline 193.7 MB/s = 128.8% of baseline.
-- Concurrency 500: direct 158.6 MB/s vs baseline 176.9 MB/s = 89.7% of baseline.
+| Concurrency | Direct MB/s | Baseline MB/s | Ratio | Target |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 93.3 | 233.2 | 40.0% | NOT met |
+| 10 | 583.6 | 474.2 | 123.1% | met |
+| 100 | 475.6 | 468.9 | 101.4% | met |
+| 500 | 348.8 | 425.0 | 82.1% | NOT met |
 
-Result: the ≥90% throughput target is NOT met at concurrency 1 (54.3%) and 10 (60.9%) and is marginal at 500 (89.7%); it is met only at concurrency 100 (128.8%) in this environment. This is reported as measured, not adjusted.
+The ≥90% throughput target is NOT met at concurrency 1 (40.0%) and 500
+(82.1%); it is met at 10 (123.1%) and 100 (101.4%) in this run. Values are
+reported as measured, not adjusted. Run-to-run variance is large because
+only 3 repeats of 1.0 s each were taken on a shared machine.
 
-Likely bottleneck: the transparent direct path adds a userspace relay hop (client → loopback REDIRECT → daemon tokio copy loop → veth origin) with two 64 KiB read/write copy loops and per-chunk counter updates; at low concurrency the single Python client, daemon, and kernel sockets compete for one or two cores (daemon CPU 23% of the machine at conc 1, ~83% at conc 10), and the single-stream copy path is memory/syscall-bound. Baseline is a direct kernel-to-kernel Python socket pair on the same veth without userspace relay. At higher concurrency, pipelining across connections amortizes the relay cost and direct reaches parity/superiority in some runs; variance between groups is large because each group ran once under shared-machine load.
+Likely bottleneck: the transparent direct path adds a userspace relay hop
+(client → loopback REDIRECT → daemon Tokio copy loop → veth origin) with two
+64 KiB read/write copy loops and per-chunk atomic counter updates. Baseline is
+a direct Python socket pair on the same veth with no userspace relay. At low
+concurrency this is memory/syscall-bound in the daemon (18.79% CPU at conc 1,
+141.67% at conc 10, ~2.5 CPU ms per completed connection), and the shared
+6-core machine lets Python client/daemon/origin compete. At high concurrency,
+pipelining amortizes the relay cost, but scheduling contention reduces both
+direct and baseline throughput.
 
 ### Target: direct p95 TTFB additional latency ≤ 2 ms
 
-- HTTP: baseline p95 5.92 ms, direct p95 3.52 ms, delta -2.40 ms (median delta -0.08 ms).
-- TLS: baseline p95 1.58 ms, direct p95 1.68 ms, delta +0.10 ms (median delta +0.14 ms).
+- HTTP: baseline p95 2.137 ms, direct p95 1.048 ms, delta −1.089 ms (median
+  delta −0.035 ms; p99 delta −1.674 ms).
+- TLS TTFB: baseline p95 0.684 ms, direct p95 0.556 ms, delta −0.128 ms
+  (median +0.101 ms; p99 −0.305 ms).
+- TLS handshake: baseline p95 46.663 ms, direct p95 45.212 ms, delta −1.451 ms
+  (median −0.554 ms).
+- Connect: baseline p95 0.283 ms, direct p95 0.071 ms, delta −0.212 ms.
 
-Result: TLS p95 TTFB delta is +0.10 ms (within the ≤2 ms target); HTTP p95 TTFB is lower than baseline in this run (−2.40 ms), with median −0.08 ms. The target is met for both measured streams within run noise; however, p95 values are noisy (30 samples ×3 repeats) and should be treated as indicative rather than precision measurements.
+Result: the ≤2 ms direct p95 TTFB target is met for both streams (both are
+lower than baseline in this run; measured deltas are within run noise). p95
+values over 90 samples ×3 repeats are indicative rather than precision
+measurements.
 
 ### Fallback / cached fallback overhead
 
-- Throughput at conc 1: direct 92.2 MB/s, fallback 29.2 MB/s (31.6% of direct), cached 29.7 MB/s (32.2% of direct).
-- HTTP p95 TTFB: direct 3.52 ms, fallback 6.55 ms (delta +3.03 ms), cached 6.35 ms (delta vs fallback -0.20 ms).
-- TLS p95 TTFB: direct 1.68 ms, fallback 2.04 ms (delta +0.36 ms), cached 4.97 ms (delta vs fallback +2.93 ms).
-- Connection rate: baseline 5233.1 conns/s, direct 2885.8, fallback 1789.7, cached 1957.2.
-- Fallback adds a full HTTP CONNECT tunnel hop (client → daemon → mock proxy → origin) and the direct-connect failure/probe step on first attempt; cached fallback skips the direct probe and dials the proxy immediately, so its throughput is close to uncached fallback at conc 1 (proxy dominates) and its connection rate is slightly higher. Cached latency p95 is noisy (e.g. TLS p95 4.97 ms vs fallback 2.04 ms) due to system noise and the proxy/TLS handshake variance; medians are the more stable indicator.
-- Fallback/cached throughput at higher concurrency (conc 10/100) is lower than direct because each connection traverses the extra mock-proxy hop and userspace relay; cached is consistent with fallback within noise at low concurrency.
+- Throughput at conc 1: direct 93.3 MB/s, fallback 28.4 MB/s (30.4% of
+  direct), cached 33.4 MB/s (35.8% of direct).
+- Throughput at conc 10/100/500: fallback 273.4/380.2/343.4 MB/s, cached
+  246.3/374.4/314.9 MB/s; conc 500 fallback/cached numbers include the reset
+  connection losses noted above.
+- HTTP TTFB p95: direct 1.048 ms, fallback 1.568 ms (+0.520 ms), cached
+  2.278 ms (+1.230 ms vs direct; +0.710 ms vs fallback).
+- TLS TTFB p95: direct 0.556 ms, fallback 0.731 ms (+0.175 ms), cached
+  0.867 ms (+0.311 ms vs direct; +0.136 ms vs fallback).
+- TLS handshake p95: direct 45.212 ms, fallback 45.796 ms (+0.584 ms), cached
+  50.320 ms (+5.108 ms vs direct).
+- Connection rate: baseline 9386.0/s, direct 6959.1/s (74.1% of baseline),
+  fallback 4165.8/s (59.9% of direct), cached 4110.3/s (59.1% of direct).
 
-## 7. Notes for requirement mapping
+Fallback adds a full HTTP CONNECT tunnel hop (client → daemon → mock proxy →
+origin) and, on uncached first attempts, a failed direct-connect step; cached
+fallback skips that probe and dials the proxy immediately. Cached latency p95
+is noisy (HTTP p99 10.032 ms, TLS handshake p95 50.320 ms) due to proxy/TLS
+handshake variance and shared-machine load; medians are more stable.
 
-- Release build was used for both binaries (`target/release/shadowpass`, `target/release/sp-mock`).
-- Each group has 3 repeats; median/p95/p99 are computed over repeats for throughput/connection-rate and over all 90 samples for latency percentiles.
-- Verification confirms no duplicate/lost application bytes on completed connections and exact proxy byte accounting for fallback groups.
-- The measured target line (direct ≥90% baseline throughput) is missed at low concurrency on this machine; the real numbers and bottleneck explanation are recorded in §6 rather than hidden.
+## 8. Next-step optimization suggestions (NOT implemented in this round)
+
+These are recommendations with expected benefit and verification; this round
+only measured and reported the current implementation.
+
+1. **Batch/lighten relay counters and buffer handling** — move per-chunk
+   atomic counter updates out of the hot copy loop (accumulate per loop/batch)
+   and benchmark 128–256 KiB copy buffers vs the fixed 64 KiB loop. Expected
+   benefit: lower CPU ms per connection/Gbit and higher single-stream direct
+   throughput (toward the conc 1 target). Verification: rerun
+   `scripts/perf-netns.sh` with the same 3 repeats and compare conc 1/500
+   throughput ratio and `CPU ms/Gbit`; keep byte verification true.
+2. **Reduce per-connection allocation/footprint** — allocate relay buffers
+   lazily or reuse pooled buffers instead of `vec![0; 65536]` per direction per
+   connection. Expected benefit: lower RSS delta/conn and peak RSS at conc
+   100/500 (currently ±28–66 KB/conn and 73 MB direct peak); verification:
+   compare §3 RSS columns and §5 post-stress RSS with active_connections=0.
+3. **Eliminate concurrency-500 fallback timeouts** — raise the example/perf
+   `upstream.response_timeout_ms` above 1500 ms under heavy concurrency and/or
+   make the mock proxy accept path faster (batch accept, avoid per-request
+   spawn contention). Expected benefit: zero `http_connect_timeouts` and zero
+   client resets at conc 500, recovering ~80–110 completed connections/run.
+   Verification: daemon stats `http_connect_timeouts=0`, client errors=0,
+   proxy CONNECT count == completed connections and bytes still exact.
+4. **Reduce loopback relay syscall count** — investigate `copy_buf`/vectored
+   read/write or platform `splice` between client/upstream sockets for the
+   Linux daemon path (keeping the same safe wrappers and no new capture
+   semantics). Expected benefit: higher conc 1 direct ratio and lower CPU per
+   Gbit. Verification: same perf harness + full module/e2e gates.
+5. **Measure with a native (non-Python) load generator** — use a small Rust or
+   compiled client with fixed thread affinity to reduce Python GIL/client
+   noise at high concurrency. Expected benefit: tighter p95/p99 and clearer
+   throughput signal; verification: compare same topology with the new
+   generator and retain Python harness as a reference.
+
+## 9. Notes for requirement mapping
+
+- Handoff target: direct ≥90% baseline throughput — measured per-concurrency;
+  misses documented in §7, no fabricated pass.
+- Handoff target: direct p95 TTFB additional ≤2 ms — met in this run, deltas
+  and noise caveat documented.
+- Metrics required by handoff: throughput, connection/TLS handshake/TTFB
+  p50/p95/p99 (medians used as p50 in tables; full median/p95/p99 in JSON),
+  new connections/s, CPU, RSS, per-connection memory, proxy/origin byte
+  verification and no-duplicate/no-loss evidence, environment, repeats,
+  warmup, duration, topology limits, fallback extra time, bottleneck and next
+  steps.
+- Limitations: loopback REDIRECT + veth peer topology is not internet
+  performance; absolute throughput and latency are not comparable to WAN
+  measurements. The client, daemon, mock proxy and mock origins share the
+  host kernel/CPU; concurrency 500 stresses this 6-core/15 GB machine. Each
+  benchmark group ran three repeated measurements (`--repeats 3`) in
+  sequence, and the median across the 3 repeats is reported (latency
+  percentiles are computed over 90 samples per group).
