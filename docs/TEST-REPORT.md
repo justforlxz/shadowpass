@@ -12,21 +12,21 @@ All commands run in the worktree with `RUSTC_WRAPPER=$HOME/.local/bin/sccache`
 | --- | --- | --- | --- |
 | Formatting | `cargo fmt --all -- --check` | PASS | exit 0, no diff |
 | Lint | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | PASS | exit 0 |
-| Tests (debug) | `cargo test --workspace` | PASS | 101 lib unit + 4 `cli_firewall` integration + 13 `integration` = 118 tests; 0 failed |
-| Tests (release) | `cargo test --workspace --release` | PASS | same 118 tests; 0 failed |
+| Tests (debug) | `cargo test --workspace` | PASS | 102 lib unit + 4 `cli_firewall` integration + 13 `integration` = 119 tests; 0 failed |
+| Tests (release) | `cargo test --workspace --release` | PASS | same 119 tests; 0 failed |
 | Release build | `cargo build --workspace --release` | PASS | exit 0; `target/release/shadowpass`, `target/release/sp-mock` |
 | Dependencies unused | `cargo machete` | SKIP | `error: no such command: machete`; tool is not installed on this host and is not claimed as passed |
-| Netns e2e (release) | `bash scripts/e2e-netns.sh` | PASS | exit 0; `E2E SUMMARY: PASS=16 FAIL=0 SKIP_OPTIONAL=3` (14 cases + SIGTERM table cleanup + control-socket cleanup) |
+| Netns e2e (release) | `bash scripts/e2e-netns.sh` | PASS | exit 0; `E2E SUMMARY: PASS=18 FAIL=0 SKIP_OPTIONAL=2` (16 cases + SIGTERM table cleanup + control-socket cleanup) |
 | Performance run (release) | `bash scripts/perf-netns.sh --repeats 3 --latency-samples 30 --bulk-seconds 1.0 --conn-seconds 1.0 --concurrency 1,10,100,500` | PASS (measurement; target analysis in PERFORMANCE-REPORT) | exit 0; all groups `verify=True`; results committed at `experiments/evidence/perf-results-stage1.json` |
 | Optional Mihomo coexistence | `scripts/e2e-netns.sh` | SKIP | `mihomo not installed (optional per handoff)` |
-| UID exclusion live test | `scripts/e2e-netns.sh` | SKIP | rootless `unshare -Urn` maps only uid 0; a second mapped UID requires `/etc/subuid` range; rule emission is unit-tested |
+| UID exclusion live test | `scripts/e2e-netns.sh` case 16 | PASS | maps a second UID (1000) from the user's `/etc/subuid` range with `unshare --user --map-users` + `setpriv`; excluded-UID real traffic bypasses daemon (accepted delta 0, origin OK), root control traffic is captured; conditionally SKIPs only with real environment reason if subuid/`setpriv`/`--map-users` is unavailable |
 | cgroup exclusion live test | `scripts/e2e-netns.sh` | SKIP | cgroup exclusion is not implemented in stage 1; not falsely claimed as verified |
 
-`cargo test --workspace` totals: 101 lib unit tests + 4 `tests/cli_firewall.rs`
-+ 13 `tests/integration.rs` = 118 tests, 0 failed, in both debug and release
+`cargo test --workspace` totals: 102 lib unit tests + 4 `tests/cli_firewall.rs`
++ 13 `tests/integration.rs` = 119 tests, 0 failed, in both debug and release
 profiles. (`cargo test --list` exact counts: cache 10, cli 3, config 10,
-firewall 18, mock 1, observability 8, platform 6, relay 6, session 10, tls 14,
-transparent 3, upstream 12 = 101 unit; `cli_firewall` 4; `integration` 13.)
+firewall 19, mock 1, observability 8, platform 6, relay 6, session 10, tls 14,
+transparent 3, upstream 12 = 102 unit; `cli_firewall` 4; `integration` 13.)
 
 E2e release tail:
 
@@ -45,16 +45,20 @@ PASS 11 ipv4-ipv6
 PASS 12 bypass-rules
 PASS 13 concurrency-close-halfclose-no-leak
 PASS 14 duplicate-start-reload-restart
+PASS 15 owned-priority-drift-refused-remove-install
+PASS 16 uid-exclusion-real-traffic
 PASS cleanup-sigterm-removes-table
 PASS cleanup-removes-control-socket
 SKIP optional-mihomo-coexistence: mihomo not installed (optional per handoff)
-SKIP optional-uid-exclusion: rootless netns maps a single UID; requires /etc/subuid mapping for a second UID
-SKIP optional-cgroup-exclusion: not implemented in stage 1 (skuid/SO_MARK only)
-E2E SUMMARY: PASS=16 FAIL=0 SKIP_OPTIONAL=3
+SKIP optional-cgroup-exclusion: cgroup exclusion is not implemented in this MVP (skuid and SO_MARK only)
+E2E SUMMARY: PASS=18 FAIL=0 SKIP_OPTIONAL=2
 ```
 
-The netns script re-executes itself under `unshare -Urn` (rootless network
-namespace) and creates/destroys its own peer netns, veth pair, mock servers,
+The netns script re-executes itself under a rootless user+network namespace:
+when `/etc/subuid` has a range for the user, `setpriv` exists and
+`unshare --user --map-users=0:<uid>:1 --map-users=1000:<subuid>:1 --net` works,
+it maps a second UID `1000` (case 16); otherwise it falls back to
+`unshare -Urn` and records a real environment SKIP reason. It creates/destroys its own peer netns, veth pair, mock servers,
 processes and nftables tables under `trap` cleanup. It does not modify the
 host network namespace, host routing/nftables/Mihomo config; after the run
 the isolated netns is destroyed and no test table remains there. All test
@@ -69,7 +73,7 @@ captured then bypassed inside the test netns).
 | Config | 10 | PASS | `defaults_fill_missing_optional_sections`, `parses_valid_example`, `priority_text_roundtrip`, `rejects_bad_priority`, `rejects_bad_table_names_and_capture_rules`, `rejects_bad_upstream_kind_and_auth`, `rejects_invalid_listener`, `rejects_missing_required_fields`, `rejects_port_conflict_between_listener_and_capture`, `rejects_timeouts_zero_and_limits` |
 | CLI | 3 | PASS | `config_summary_is_printable_json`, `parses_required_cli_commands`, `rejects_unknown_commands_and_bad_paths` |
 | Platform / original destination | 6 | PASS | `default_excluded_classes`, `original_destination_bad_fd_returns_error_not_panic`, `parse_rejects_short_or_wrong_family`, `parse_v4_sockaddr`, `parse_v6_sockaddr`, `set_mark_bad_fd_returns_error_not_panic` |
-| Firewall manager | 18 | PASS | `auto_priority_fails_when_no_safe_value`, `auto_priority_must_be_earlier_than_mihomo`, `auto_priority_prefers_minus_100`, `auto_priority_skips_occupied_and_stays_after_minus_150`, `descriptor_equivalence_accepts_bare_host_addresses_from_nft`, `detects_foreign_table_without_comment`, `fixed_priority_validation`, `generated_ruleset_contains_anti_loop_exclusions_and_capture`, `generated_ruleset_replace_starts_with_delete_and_scopes_cidrs`, `legacy_output_rules_mark_100_and_mihomo`, `lower_bound_tracks_route_chains_and_legacy_nat`, `mihomo_below_dynamic_floor_reports_no_safe_priority`, `occupied_priorities_and_mihomo`, `owned_table_priority_does_not_block_reinstall`, `parses_table_comment_and_output_chains`, `rejects_bad_json`, `spec_from_config_matches_config`, `structure_validation_rejects_external_chain_rule_and_priority_drift` |
+| Firewall manager | 19 | PASS | `auto_priority_fails_when_no_safe_value`, `auto_priority_must_be_earlier_than_mihomo`, `auto_priority_prefers_minus_100`, `auto_priority_skips_occupied_and_stays_after_minus_150`, `descriptor_equivalence_accepts_bare_host_addresses_from_nft`, `detects_foreign_table_without_comment`, `fixed_priority_validation`, `generated_ruleset_contains_anti_loop_exclusions_and_capture`, `generated_ruleset_replace_starts_with_delete_and_scopes_cidrs`, `legacy_output_rules_mark_100_and_mihomo`, `lower_bound_tracks_route_chains_and_legacy_nat`, `mihomo_below_dynamic_floor_reports_no_safe_priority`, `occupied_priorities_and_mihomo`, `owned_priority_drift_is_rejected_by_plan_install_and_matching_priority_replaces`, `owned_table_priority_does_not_block_reinstall`, `parses_table_comment_and_output_chains`, `rejects_bad_json`, `spec_from_config_matches_config`, `structure_validation_rejects_external_chain_rule_and_priority_drift` |
 | Transparent listener | 3 | PASS | `bind_two_loopback_listeners_and_release_fds`, `classify_redirect_non_redirect_and_rejected`, `non_redirected_getsockopt_returns_listener_addr` |
 | TLS parser | 14 | PASS | `detects_ech_and_unknown_extensions_without_sni`, `early_data_record_after_client_hello_stays_trailing`, `glued_client_hello_and_extra_record_yields_prefix`, `malformed_client_hello_bodies`, `malformed_record_header_cases`, `parses_single_record_with_sni`, `parses_without_sni`, `partial_stream_never_panics_and_needs_more_or_malformed`, `plaintext_is_not_tls`, `record_headers_splits_glued_records_and_stops_on_truncation`, `sni_extension_rejects_trailing_bytes_after_hostname`, `sni_ext_length_overflow_is_malformed`, `splits_client_hello_across_records_at_every_boundary`, `truncation_and_overflow_handling` |
 | Session state machine | 10 | PASS | `bypass_reasons_cover_self_proxy_ports_cidrs`, `client_hello_probe_failure_after_trailing_data_sent_is_unsafe`, `client_hello_probe_failure_replays_once_with_kind`, `direct_connect_failure_always_allows_single_fallback`, `direct_probe_failure_before_client_hello_suppressed`, `fallback_flow_reaches_relay_only_after_commit`, `ipv6_self_and_capture_bypass`, `legal_and_illegal_transition_table_is_exact`, `non_tls_flush_marks_app_data_and_commits_direct`, `server_first_byte_commit_forbids_fallback_forever` |
@@ -86,9 +90,11 @@ direct asserts `direct_connect_latency.count=1` and
 `direct_connect_latency=1`, `fallback_connect_latency=1`,
 `tls_handshake_latency=1`, `ttfb_latency=1`, `relay_duration_latency=1`.
 Observation tests cover bucket boundaries and summary (count/sum/avg), plus
-snapshot JSON field presence/round-trip.
+snapshot JSON field presence/round-trip. `tls_handshake_latency` measures
+session start to first server byte for TLS sessions (not pure TLS protocol
+handshake completion); it shares the first-server-byte instant with TLS TTFB.
 
-## 3. Netns end-to-end stage matrix (14 cases + cleanup + optional skips)
+## 3. Netns end-to-end stage matrix (16 cases + cleanup + optional skips)
 
 Release `target/release/shadowpass` and `target/release/sp-mock`, real `curl`
 without `--proxy`, Python mock origins, rootless `unshare -Urn` with veth
@@ -108,13 +114,15 @@ between root netns (client/daemon/mock proxy) and peer netns (origins).
 | 10 | Failure cache TTL expiry re-probes | PASS | Cache hit skips direct within TTL; after TTL expiry next session attempts direct again then fallback. |
 | 11 | IPv4 and IPv6 | PASS | IPv4 and IPv6 (`[2001:db8:1::10]` / `[2001:db8:1::20]`) direct and fallback paths; original-destination extraction; bracketed authority. |
 | 12 | Bypass rules (real traffic + counters) | PASS | Real traffic: loopback origin `127.0.0.1:18080` and private origin `10.0.0.1:18080` (capture_cidrs explicitly include `127.0.0.0/8`, `10.0.0.0/8` in this netns) bypass daemon with accepted delta 0 and origin request delta 1. Excluded CIDR `198.51.100.99:18080` and excluded port `198.51.100.10:18084` bypass with origin body OK. Self-listener `127.0.0.1:17890` connection is accepted by listener, then rejected as non-redirected (accepted delta 1, non_redirected delta 1, direct attempts delta 0, proxy delta 0 — no recursion). Fallback listener `127.0.0.1:17891` traffic accepted delta 0 and proxy CONNECT delta 0. Nft rules show `meta mark 0x00005350 ... return`, skuid/write returns, loopback/private/default exclusions and capture. |
-| 13 | Concurrency, close, half-close, upstream EOF, no leak/hang | PASS | 12 concurrent direct + 12 concurrent fallback sessions completed; active connections returned 0; origin/proxy counts and byte counters exact; half-close echo and abrupt client close handled; upstream-active EOF/RST client test (12083) leaves active_connections delta 0 after EOF cleanup. |
-| 14 | Duplicate start / reload / restart safety | PASS | Same-config second daemon exits nonzero while first keeps running; first daemon's table remains healthy and captured curl returns DIRECT_OK. `shadowpass firewall install` reload succeeds leaving table + traffic working; SIGTERM removes table; restart re-installs table and captured traffic works again. |
+| 13 | Concurrency, close, half-close, upstream EOF, no leak/hang | PASS | 12 concurrent direct + 12 concurrent fallback sessions completed; active connections returned 0; origin/proxy counts and byte counters exact; half-close echo and abrupt client close handled; upstream-active EOF/RST client test (18083) leaves active_connections delta 0 after EOF cleanup. |
+| 14 | Duplicate start / reload / restart safety | PASS | Same-config second daemon exits nonzero (explicitly rejects rc=124 timeout and rc=0) with stderr matching `another shadowpass instance|control socket lock`; first daemon keeps running; first daemon's table remains healthy and captured curl returns DIRECT_OK. `shadowpass firewall install` reload succeeds leaving table + traffic working; SIGTERM removes table; restart re-installs table and captured traffic works again. |
+| 15 | Owned table priority drift refused on remove and reinstall | PASS | CLI installs `shadowpass_drift` (priority -100), test deletes it and re-applies the returned script with chain priority rewritten to -99 via real nft. `firewall remove` exits nonzero with `priority is`/`expected` diagnostic, table remains with identical nft JSON hash; `firewall install` also exits nonzero with diagnostic, table remains hash-identical and is not overwritten back to -100; no control socket/lock touched. |
+| 16 | UID exclusion real traffic (second mapped UID) | PASS | User namespace maps host uid 0 and mapped test uid 1000 from `/etc/subuid`; `exclude_uids = [1000]` emits `meta skuid 1000 ... return`. `setpriv --reuid=1000` curl to captured direct target succeeds directly (`DIRECT_OK`) with daemon `accepted` delta 0 and origin requests +1 (bypass proves exclusion; control flow would be intercepted). Root control curl is captured (accepted +1, origin requests +1) and returns `DIRECT_OK`, proving the case has detection power. |
 | — | SIGTERM cleanup removes only own table | PASS | Stopping daemon removes `inet shadowpass` (ownership/structure validated); other table `shadowpass2` not touched; isolated netns is destroyed by trap. |
 | — | Control socket cleanup | PASS | `/run/...` control socket removed on graceful shutdown; lock/control tests cover bad socket path. |
 | — | Optional Mihomo coexistence | SKIP | Mihomo is not installed on this host; not verified live and explicitly marked unverified. |
-| — | Optional live UID exclusion | SKIP | Rootless `unshare -Urn` maps one UID only; requires `/etc/subuid` range to run a second UID. Rule generation is unit-tested. |
-| — | Optional cgroup exclusion | SKIP | cgroup exclusion not implemented in stage 1 (traffic bypass uses skuid/mark only); not claimed. |
+| — | Optional live UID exclusion | PASS | Real mapped second-UID traffic ran in case 16 (excluded UID bypass, root control captured); conditional SKIP only if subuid/setpriv/`--map-users` unavailable. |
+| — | Optional cgroup exclusion | SKIP | cgroup exclusion not implemented in stage 1 (traffic bypass uses skuid/mark only); not claimed. Two optional skips total (Mihomo absent, cgroup unimplemented); UID runs live. |
 
 Config generated per run; all processes, peer netns, veth, tables, mock files
 and socket/lock files are removed by `trap` cleanup. Host network/routing/
@@ -126,18 +134,18 @@ nftables/Mihomo unchanged.
 | --- | --- | --- |
 | Config parsing/validation, loopback listener, built-in exclusions, reject DNS port 53, reject capture containing upstream port | PASS | 10 config unit tests + e2e cases 11/12 |
 | CLI commands (`check-config`, `status`, `stats`, `cache list`, `cache flush`, `firewall check/install/remove`) | PASS | CLI unit tests, `tests/cli_firewall.rs`, e2e status/stats/firewall usage |
-| nftables owned table, runtime priority probing (dynamic lower bound from host route chains/legacy nat), atomic batch install/replace/rollback, structure validation before replace/remove, ownership guard | PASS | 18 firewall tests, 4 `cli_firewall` tests, e2e cases 9/12/14 + cleanup; verify-failure rollback proven with fake `nft` on PATH; external chain/rule/priority drift refused; table remains after refused removal |
+| nftables owned table, runtime priority probing (dynamic lower bound from negative host route chains/legacy nat; non-route filter negative chains excluded and reported in `priority_lower_bound_scope`), atomic batch install/replace/rollback, structure validation before replace/remove with expected priority always enforced, ownership guard | PASS | 19 firewall tests, 4 `cli_firewall` tests, e2e cases 9/12/14/15 + cleanup; verify-failure rollback proven with fake `nft` on PATH; external chain/rule/priority drift refused on remove and install (e2e case 15 proves table hash unchanged and no overwrite); table remains after refused removal |
 | Original destination getsockopt v4/v6, non-redirect guard, fail-closed | PASS | 6 platform tests + e2e transparent/IPv6 cases; pure parse/socket bad-fd tests |
 | TLS incremental parser (fragmentation, cross-record, glued, malformed, overflow, ECH/no-SNI, trailing SNI bytes rejection, limits) | PASS | 14 TLS tests + e2e cases 4–7 |
 | Session state machine and safe replay rules, latency recording, dead code removed | PASS | 10 session tests + 13 integration tests (incl. latency counts) + e2e cases 3–8 |
 | Direct/HTTP CONNECT connectors, timeouts, status handling, auth unsupported | PASS | 12 upstream tests + integration + e2e cases 3/9 |
 | Relay correctness/backpressure/half-close/idle/shutdown + first-byte metric + upstream EOF cleanup | PASS | 6 relay tests + integration concurrency + e2e case 13 upstream EOF |
 | Failure cache TTL/capacity/concurrency | PASS | 10 cache tests + integration TTL test + e2e case 10 |
-| Observability counters/latency histograms/redaction; stats JSON matches fields | PASS | 8 observability tests; snapshot includes five latency histograms and no removed dead fields; latency counts asserted in integration |
+| Observability counters/latency histograms/redaction; stats JSON matches fields | PASS | 8 observability tests; snapshot includes five latency histograms and no removed dead fields; latency counts asserted in integration; `tls_handshake_latency` documented as session start to first server byte (TLS TTFB instant), not pure handshake completion |
 | Control socket sync bind/errors/permissions + single-instance lock | PASS | `tests/cli_firewall.rs` bad socket path fails fast with ERROR log; duplicate daemon rejected while first stays healthy; socket mode 0600, parent dir 0750; successful shutdown logs task exit and removes socket |
 | Independent mock proxy + mock origin (no Mihomo) | PASS | `src/mock.rs`, `scripts/mock_http_origin.py`, `scripts/raw_tls_probe.py`, `scripts/tls_https_client.py`; used by all integration/e2e/perf tests |
 | Systemd unit, example config, nftables install/cleanup docs | PASS (deliverables; not installed live) | `deploy/shadowpass.service`, `config/shadowpass.example.toml`, `README.md`; CLI install/remove exercised in netns; no live host systemd install claimed |
 | Performance report with full metrics/env/targets/limitations/next steps | PASS (target miss documented) | `docs/PERFORMANCE-REPORT.md`, raw artifact `experiments/evidence/perf-results-stage1.json`, reproducible command in report; direct/baseline ratio target misses at conc 1/500 documented honestly |
 | Mihomo coexistence | SKIP | No Mihomo binary installed; optional per handoff; unit tests cover priority ordering/ownership. |
-| Live UID exclusion / cgroup exclusion | SKIP | Reasons in §1/§3; rule emission tested, live second UID not run without subuid mapping, cgroup exclusion not implemented. |
+| UID exclusion / cgroup exclusion | PASS / SKIP | UID exclusion live real-traffic e2e case 16 PASS (mapped second UID via subuid, excluded UID bypass, root control captured); cgroup exclusion not implemented (explicit SKIP). |
 | `cargo machete` | SKIP | Tool not installed; reported as skipped. |
