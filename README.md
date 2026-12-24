@@ -1,5 +1,7 @@
 # shadowpass
 
+[简体中文](README.zh_CN.md)
+
 `shadowpass` is a small transparent TCP smart-proxy daemon for Linux. It intercepts only the TCP ports/CIDRs you explicitly configure with an nftables `inet` table, probes the original destination directly, and falls back to an HTTP CONNECT upstream proxy when direct access fails within the documented safe replay rules.
 
 The implementation is intentionally narrow for stage 1: no TLS MITM, no local CA, no DNS service or hijacking, no UDP/QUIC/HTTP3 capture, and no general rule engine. Linux is the only supported platform.
@@ -87,7 +89,7 @@ timeout_ttl_seconds = 60
 
 [logging]
 level = "info"
-log_targets = false                # default redacts target/SNI in logs
+log_targets = false                # opt in to connection addresses and debug SNI
 
 [control]
 socket_path = "/run/shadowpass/control.sock"
@@ -96,7 +98,32 @@ socket_path = "/run/shadowpass/control.sock"
 relay_idle_timeout_ms = 0          # 0 disables idle timeout
 ```
 
-Config validation rejects non-loopback listeners, port conflicts (including `capture_ports` containing the upstream proxy port), unsupported upstream kinds/auth, DNS port 53 capture, non-TCP protocols, invalid table/chain names, and unsafe timeouts/limits. `priority = "auto"` probes the host ruleset at runtime: it scans output-hook chains across nft families and legacy iptables, derives a dynamic lower bound (kernel nat floor `-200`, raised to the highest negative non-Mihomo output `route`/mangle chain priority such as `-150`, and to `-100` when legacy nat OUTPUT has custom rules), avoids all occupied output priorities, and selects a value earlier than any identified Mihomo chain. Negative-priority non-route `filter` chains are **not** included in the lower-bound scan; this boundary is reported by `firewall check` as `priority_lower_bound_scope`. If no safe value exists, startup fails with diagnostics instead of guessing; `firewall check` is read-only and prints the derived lower bound, its scope and the chosen priority.
+Config validation rejects non-loopback addresses in `[listener]`, port conflicts (including `capture_ports` containing the upstream proxy port), unsupported upstream kinds/auth, DNS port 53 capture, non-TCP protocols, invalid table/chain names, and unsafe timeouts/limits. `priority = "auto"` probes the host ruleset at runtime: it scans output-hook chains across nft families and legacy iptables, derives a dynamic lower bound (kernel nat floor `-200`, raised to the highest negative non-Mihomo output `route`/mangle chain priority such as `-150`, and to `-100` when legacy nat OUTPUT has custom rules), avoids all occupied output priorities, and selects a value earlier than any identified Mihomo chain. Negative-priority non-route `filter` chains are **not** included in the lower-bound scan; this boundary is reported by `firewall check` as `priority_lower_bound_scope`. If no safe value exists, startup fails with diagnostics instead of guessing; `firewall check` is read-only and prints the derived lower bound, its scope and the chosen priority.
+
+Connection logging is off by default. To enable it manually, set `log_targets = true` under `[logging]` and restart the daemon (`sudo systemctl restart shadowpass` for systemd). At `info` level, each redirected connection emits one `intercepted TCP connection` event with `ingress` (`local` or `gateway`), `src_ip`, `src_port`, `dst_ip` and `dst_port`. The destination is the original endpoint before redirection. The event contains neither payloads nor connection outcomes. At `debug` or `trace` level the same option also enables TLS SNI logging. Set `log_targets = false` and restart after troubleshooting.
+
+### Optional IPv4 gateway
+
+To intercept downstream TCP connections, route the clients through this Linux host and add the following section to the configuration. Replace `lan0`, the source subnet and the listener address with your LAN settings. Use the interface's primary IPv4 address and a free TCP port. A `/32` limits interception to one client. Omit the section to keep capture local to the host.
+
+```toml
+[gateway]
+interface = "lan0"
+source = "10.77.0.0/24"
+address = "10.77.0.1:27891"
+probe_ports = [80, 443, 7824, 8080, 993]
+connect_ports = []
+```
+
+The gateway inherits `firewall.capture_ports` and adds both optional port lists. To capture exactly these five ports downstream and only HTTPS locally, set `capture_ports = [443]` in the existing `[firewall]` section. Keep `firewall.enabled = true` and `capture_ports` nonempty.
+
+- `probe_ports` try direct first and ignore ordinary failure entries. ShadowPass can retry a replayable TLS ClientHello through CONNECT. It never replays application data. If the direct upstream resets after receiving the initial application data and before any reply, ShadowPass closes that connection and caches `gateway_reset` when caching is enabled. New gateway connections to the same IP and port use CONNECT until `cache.reset_ttl_seconds` expires or CONNECT fails. This entry does not affect local traffic.
+- `connect_ports` go straight to the upstream HTTP CONNECT proxy. For example, move `7824` from `probe_ports` to `connect_ports` if that service needs an immediate tunnel. The two lists must be disjoint.
+- Inherited ports outside both lists use the usual failure cache. The lists do not change local OUTPUT rules.
+
+The `prerouting` NAT chain runs at priority `-101`. It matches the LAN interface and IPv4 source, skips router-local destinations and respects destination CIDRs and port exclusions. UID exclusions apply only to OUTPUT. Allow redirected connections to the device-bound listener in the host input firewall. The listener checks the source subnet again. Gateway mode does not intercept IPv6, UDP or DNS.
+
+Before changing the managed rules, stop the daemon with its old configuration so it can remove the old table. Validate the new file with `check-config`, start the daemon and inspect `sudo nft list chain inet shadowpass prerouting` while a client connects. Substitute your table name if needed.
 
 ## Running
 
@@ -112,7 +139,7 @@ Run the daemon in the foreground:
 sudo shadowpass --config /etc/shadowpass/config.toml run
 ```
 
-On startup with `firewall.enabled = true`, the daemon first ensures the control socket directory (0750), acquires a non-blocking exclusive `flock` on `<control_socket>.lock`, binds the control socket listener (socket mode 0600) and both loopback TCP listeners synchronously, then probes `SO_MARK` capability (failing closed with an ERROR log if unavailable) and installs its owned nftables table via one atomic `nft -f -` batch, writing the selected priority to logs/status. Failures during lock, control/listener bind, or config validation exit nonzero with a logged error before any firewall mutation. On SIGTERM/SIGINT it drains connections, removes only its own table after ownership/structure validation, and removes the control socket (the flock is released when the lock fd closes); a foreign table with the configured name is never deleted or overwritten. A second daemon with the same config is rejected while the first keeps running and keeping its table.
+On startup with `firewall.enabled = true`, the daemon first ensures the control socket directory (0750), acquires a non-blocking exclusive `flock` on `<control_socket>.lock`, binds the control socket listener (socket mode 0600), both loopback TCP listeners and the optional gateway listener synchronously, then probes `SO_MARK` capability (failing closed with an ERROR log if unavailable) and installs its owned nftables table via one atomic `nft -f -` batch, writing the selected priority to logs/status. Failures during lock, control/listener bind, or config validation exit nonzero with a logged error before any firewall mutation. On SIGTERM/SIGINT it drains connections, removes only its own table after ownership/structure validation, and removes the control socket (the flock is released when the lock fd closes); a foreign table with the configured name is never deleted or overwritten. A second daemon with the same config is rejected while the first keeps running and keeping its table.
 
 ### CLI commands
 
@@ -133,8 +160,8 @@ shadowpass --config /etc/shadowpass/config.toml firewall remove
 ## Firewall / nftables lifecycle
 
 - The table is `inet <table>` (default `shadowpass`) with comment `managed-by=shadowpass`. Only this table is managed; the daemon never flushes the global ruleset.
-- Before replacing or deleting an owned table, the daemon validates its structure (single configured chain with `type nat hook output`, accept policy, expected installed priority, all rules confined to that chain, exact expected rule descriptors after CIDR normalization). External chains/rules, policy/type/hook/priority changes or rule drift produce a structure-mismatch refusal with diagnostics; the table is left untouched. The expected priority is always derived (fixed config value, or auto resolution ignoring the owned table itself) and checked on **both** remove and install/replace paths; a drifted owned table (for example priority `-100` changed externally to `-99`) is refused by `firewall remove` and `firewall install` with the expected/actual priority in the error, leaving the table byte-for-byte unchanged (e2e case 15).
-- First rule is anti-loop: `meta mark 0x5350 counter return` (matches `SO_MARK` set on all daemon upstream sockets). Then UID exclusions, built-in exclusions, custom exclusions, listener/upstream returns, and capture redirect rules to the loopback listener. **Production prerequisite for external proxies**: SO_MARK only covers the daemon's own sockets; an external upstream proxy (e.g. Mihomo) must run under its own UID and that UID must be listed in `firewall.exclude_uids` so proxy node connections emit `meta skuid <uid> counter return` before capture rules and are never redirected back into the listener. This is proven by e2e case 17 (proxy outbound to a captured target is excluded; accepted delta 1, single CONNECT) and a bounded negative proof (without UID exclusion accepted delta 2, would fail case 17). cgroup exclusion is not implemented.
+- Before replacing or deleting an owned table, the daemon validates its structure (the configured OUTPUT chain and optional PREROUTING chain, their NAT hooks, accept policies, priorities and exact rule sequences after CIDR normalization). External chains/rules, policy/type/hook/priority changes or rule drift produce a structure-mismatch refusal with diagnostics; the table is left untouched. The expected OUTPUT priority is always derived (fixed config value, or auto resolution ignoring the owned table itself) and checked on **both** remove and install/replace paths; a drifted owned table (for example priority `-100` changed externally to `-99`) is refused by `firewall remove` and `firewall install` with the expected/actual priority in the error, leaving the table byte-for-byte unchanged (e2e case 15).
+- OUTPUT starts with an anti-loop rule: `meta mark 0x5350 counter return` (matches `SO_MARK` set on all daemon upstream sockets). Then UID exclusions, built-in exclusions, custom exclusions, listener/upstream returns, and capture redirect rules to the loopback listener. **Production prerequisite for external proxies**: SO_MARK only covers the daemon's own sockets; an external upstream proxy (e.g. Mihomo) must run under its own UID and that UID must be listed in `firewall.exclude_uids` so proxy node connections emit `meta skuid <uid> counter return` before capture rules and are never redirected back into the listener. This is proven by e2e case 17 (proxy outbound to a captured target is excluded; accepted delta 1, single CONNECT) and a bounded negative proof (without UID exclusion accepted delta 2, would fail case 17). cgroup exclusion is not implemented.
 - Installation/replacement uses a single atomic batch (`delete table` + adds when replacing an owned table, or add-only when missing); read-back verifies ownership, chain priority and the expected rule descriptor sequence. If read-back verification fails, the daemon rolls back by deleting the table it just installed and reports the compound error. On daemon shutdown the table is removed only after structure validation; `deploy/shadowpass.service` also has an ownership/structure-checked `ExecStopPost` best-effort cleanup for abnormal exits.
 - Capture defaults to none; UDP, DNS (port 53), fallback listener traffic, self listener port and the upstream proxy connection are never captured.
 
@@ -168,10 +195,10 @@ sudo podman run -d --name shadowpass --network=host --cap-add=NET_ADMIN \
 
 ## Troubleshooting
 
-- **`check-config` fails**: read the validation error; ensure addresses are loopback, ports do not conflict (including capture ports vs listener/upstream), `capture_ports` are set when firewall is enabled (and contains neither port 0, 53, listener nor upstream), and no unsupported keys/auth/protocols are used.
+- **`check-config` fails**: read the validation error; check that `[listener]` uses loopback and `[gateway]` uses the LAN address, ports do not conflict (including capture ports vs listener/upstream), `capture_ports` are set when firewall is enabled (and contains neither port 0, 53, listener nor upstream), and no unsupported keys/auth/protocols are used.
 - **Daemon exits with SO_MARK/capability error**: run with `CAP_NET_ADMIN` (see systemd unit), or set `firewall.enabled = false` for local mock/unit testing without interception. Unprivileged module/mock tests intentionally do not require the mark.
 - **`firewall check` reports foreign table, structure drift, or unsafe priority**: another table named `shadowpass` exists without the ownership comment, the owned table's chain/priority/rules do not match the expected structure, or no free output priority exists earlier than Mihomo / after the derived lower bound (host route/mangle chains, legacy nat). Choose a safe fixed priority only after checking `nft list ruleset`, or stop/rename the conflicting table; never flush the global ruleset. Owned-table structure drift is refused on both install/replace and remove, leaving the table untouched.
-- **Traffic is not intercepted**: verify `firewall.enabled = true`, `capture_ports` contains the destination port, `capture_cidrs` (if non-empty) contains the destination, and destination is not loopback/private/link-local/excluded. Use `firewall check`, `status`, `stats`, and `nft list table inet shadowpass`.
+- **Traffic is not intercepted**: verify `firewall.enabled = true`, the destination port is in `firewall.capture_ports` or a matching gateway port list, `capture_cidrs` (if non-empty) contains the destination, and destination is not loopback/private/link-local/excluded. Use `firewall check`, `status`, `stats`, and `nft list table inet shadowpass`.
 - **HTTPS/TLS connections**: stage 1 does not decrypt TLS. The parser only inspects the ClientHello to apply safe fallback rules; SNI is only logged/cache-auxiliary and is redacted unless `log_targets = true`.
 - **Fallback fails fast / proxy outbound loop**: 407 is reported as authentication unsupported (upstream auth is intentionally unsupported); non-200 statuses are logged (sanitized reason) and counted in stats. Daemon own sockets bypass capture via `SO_MARK 0x5350`; an external proxy's outbound node connections are a separate process and must be excluded via `firewall.exclude_uids` containing the proxy's running UID (verify with `firewall check`/`nft list chain inet shadowpass output`); otherwise captured targets can cause fallback CONNECT recursion. E2e case 17 covers this path and the harness raises the mock origin listen backlog to 512 so concurrent case 13 traffic cannot overflow accept queues.
 - **Latency/stats fields**: `stats` includes `direct_connect_latency`, `fallback_connect_latency`, `tls_handshake_latency`, `ttfb_latency`, `relay_duration_latency` histograms (µs bucket bounds, buckets, count, sum_us, avg_us) alongside existing counters. `tls_handshake_latency` measures session start to first server byte for TLS sessions (the same instant as TLS TTFB for the direct path), not pure TLS protocol handshake completion. Use `shadowpass stats | jq '.stats'`.
