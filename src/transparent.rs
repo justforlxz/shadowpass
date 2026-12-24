@@ -14,6 +14,7 @@ use crate::runtime::{ActiveConnectionGuard, SharedState};
 use crate::session::handle_session;
 
 pub struct BoundListeners {
+    gateway: Option<TcpListener>,
     pub v4: TcpListener,
     pub v6: TcpListener,
     pub v4_addr: SocketAddr,
@@ -33,9 +34,20 @@ pub fn bind_listeners(config: &Config) -> io::Result<BoundListeners> {
     let v6_std = bind_tcp_listener(v6_addr.ip(), v6_addr.port(), true, 1024)?;
     let v4 = TcpListener::from_std(v4_std)?;
     let v6 = TcpListener::from_std(v6_std)?;
+    let gateway = config
+        .gateway
+        .as_ref()
+        .map(|gateway| {
+            let addr = gateway.address;
+            let listener = bind_tcp_listener((*addr.ip()).into(), addr.port(), false, 1024)?;
+            socket2::SockRef::from(&listener).bind_device(Some(gateway.interface.as_bytes()))?;
+            TcpListener::from_std(listener)
+        })
+        .transpose()?;
     let v4_addr = v4.local_addr()?;
     let v6_addr = v6.local_addr()?;
     Ok(BoundListeners {
+        gateway,
         v4,
         v6,
         v4_addr,
@@ -98,7 +110,7 @@ fn read_original_destination(
 fn process_accepted(
     state: &Arc<SharedState>,
     stream: TcpStream,
-    ipv6: bool,
+    peer: SocketAddr,
     tasks: &mut JoinSet<()>,
 ) {
     state.counters.inc_accepted(1);
@@ -109,7 +121,7 @@ fn process_accepted(
             return;
         }
     };
-    let original = match read_original_destination(&stream, ipv6, state) {
+    let original = match read_original_destination(&stream, peer.is_ipv6(), state) {
         Ok(addr) => addr,
         Err(_) => return,
     };
@@ -123,6 +135,21 @@ fn process_accepted(
             drop(stream);
         }
         TargetClassification::Redirect(target) => {
+            if state.config.logging.log_targets {
+                let ingress = if local.ip().is_loopback() {
+                    "local"
+                } else {
+                    "gateway"
+                };
+                tracing::info!(
+                    ingress,
+                    src_ip = %peer.ip(),
+                    src_port = peer.port(),
+                    dst_ip = %target.ip(),
+                    dst_port = target.port(),
+                    "intercepted TCP connection"
+                );
+            }
             let permit = match state.permits.clone().try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => {
@@ -147,9 +174,26 @@ pub async fn run_listeners(state: Arc<SharedState>, bound: BoundListeners) {
             _ = state.wait_shutdown() => {
                 break;
             }
+            result = async {
+                match &bound.gateway {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match result {
+                    Ok((stream, SocketAddr::V4(peer))) if state.config.gateway.as_ref().is_some_and(|gateway| gateway.source.contains(peer.ip())) => {
+                        process_accepted(&state, stream, SocketAddr::V4(peer), &mut tasks);
+                    }
+                    Ok(_) => state.counters.inc_original_dst_rejected(1),
+                    Err(error) => {
+                        tracing::warn!(error = %sanitize_token(&error.to_string()), "gateway accept failed");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
             result = bound.v4.accept() => {
                 match result {
-                    Ok((stream, _peer)) => process_accepted(&state, stream, false, &mut tasks),
+                    Ok((stream, peer)) => process_accepted(&state, stream, peer, &mut tasks),
                     Err(error) => {
                         if state.is_shutting_down() {
                             break;
@@ -161,7 +205,7 @@ pub async fn run_listeners(state: Arc<SharedState>, bound: BoundListeners) {
             }
             result = bound.v6.accept() => {
                 match result {
-                    Ok((stream, _peer)) => process_accepted(&state, stream, true, &mut tasks),
+                    Ok((stream, peer)) => process_accepted(&state, stream, peer, &mut tasks),
                     Err(error) => {
                         if state.is_shutting_down() {
                             break;

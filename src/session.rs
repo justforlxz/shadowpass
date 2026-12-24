@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 use crate::cache::FailureKind;
 use crate::config::Config;
 use crate::observability::{redact_sni, redact_target, sanitize_token};
-use crate::relay::{relay_bidirectional_with_metrics, RelayDirection, RelayError};
+use crate::relay::{relay_bidirectional_with_metrics, RelayDirection, RelayError, RelayOperation};
 use crate::runtime::{ActiveConnectionGuard, SharedState};
 use crate::tls::{parse_client_hello, ClientHelloInfo, ParseOutcome};
 use crate::upstream::{connect_direct, connect_via_http_proxy, ConnectError, UpstreamError};
@@ -134,6 +134,7 @@ pub struct SessionMachine {
     pub server_bytes_committed: bool,
     pub fallback_used: bool,
     pub fallback_available: bool,
+    gateway_probe: bool,
 }
 
 impl SessionMachine {
@@ -141,6 +142,7 @@ impl SessionMachine {
         Self {
             state: SessionState::Accepted,
             target,
+            gateway_probe: false,
             client_hello_buffered: false,
             client_hello_bytes: 0,
             trailing_early_bytes: 0,
@@ -288,6 +290,14 @@ fn ip_in_nets(ip: std::net::IpAddr, nets: &[IpNet]) -> bool {
 }
 
 pub fn bypass_reason(config: &Config, target: SocketAddr) -> Option<BypassReason> {
+    session_bypass_reason(config, target, false)
+}
+
+fn session_bypass_reason(
+    config: &Config,
+    target: SocketAddr,
+    gateway_port: bool,
+) -> Option<BypassReason> {
     let listener = config.listener.address;
     let listener_v6 = config.effective_v6_listener();
     if target == listener {
@@ -311,7 +321,8 @@ pub fn bypass_reason(config: &Config, target: SocketAddr) -> Option<BypassReason
     if config.firewall.exclude_ports.contains(&target.port()) {
         return Some(BypassReason::ExcludePort);
     }
-    if !config.firewall.capture_ports.is_empty()
+    if !gateway_port
+        && !config.firewall.capture_ports.is_empty()
         && !config.firewall.capture_ports.contains(&target.port())
     {
         return Some(BypassReason::CapturePortMismatch);
@@ -333,11 +344,11 @@ fn lock_cache<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn cache_lookup(state: &SharedState, target: SocketAddr) -> Option<FailureKind> {
+fn cache_lookup(state: &SharedState, machine: &SessionMachine) -> Option<FailureKind> {
     if !state.cache_enabled() {
         return None;
     }
-    lock_cache(&state.cache).lookup(target, std::time::Instant::now())
+    lock_cache(&state.cache).lookup_scoped(machine.target, machine.gateway_probe, Instant::now())
 }
 
 fn cache_record(state: &SharedState, target: SocketAddr, kind: FailureKind) {
@@ -354,9 +365,9 @@ fn cache_success(state: &SharedState, target: SocketAddr) {
     }
 }
 
-fn cache_remove(state: &SharedState, target: SocketAddr) {
+fn cache_remove(state: &SharedState, machine: &SessionMachine) {
     if state.cache_enabled() {
-        lock_cache(&state.cache).remove(target);
+        lock_cache(&state.cache).remove_scoped(machine.target, machine.gateway_probe);
     }
 }
 
@@ -399,7 +410,16 @@ pub async fn handle_session(
     {
         return;
     }
-    if let Some(reason) = bypass_reason(&state.config, target) {
+    let gateway = state
+        .config
+        .gateway
+        .as_ref()
+        .filter(|gateway| client.local_addr().ok() == Some(SocketAddr::V4(gateway.address)));
+    let force_connect =
+        gateway.is_some_and(|gateway| gateway.connect_ports.contains(&target.port()));
+    let force_probe = gateway.is_some_and(|gateway| gateway.probe_ports.contains(&target.port()));
+    if let Some(reason) = session_bypass_reason(&state.config, target, force_connect || force_probe)
+    {
         tracing::debug!(reason = reason.as_str(), "bypassing target");
         machine.close();
         return;
@@ -409,9 +429,17 @@ pub async fn handle_session(
         return;
     }
 
-    if let Some(kind) = cache_lookup(&state, target) {
-        state.counters.inc_cache_hits(1);
-        tracing::debug!(failure = kind.as_str(), "failure cache hit");
+    machine.gateway_probe = force_probe;
+    let cached = if force_connect {
+        None
+    } else {
+        cache_lookup(&state, &machine)
+    };
+    if force_connect || cached.is_some() {
+        if let Some(kind) = cached {
+            state.counters.inc_cache_hits(1);
+            tracing::debug!(failure = kind.as_str(), "failure cache hit");
+        }
         if let Err(error) = machine.transition(SessionState::FallbackConnecting) {
             tracing::error!(
                 from = machine.state.as_str(),
@@ -427,7 +455,7 @@ pub async fn handle_session(
             machine,
             client,
             target,
-            FallbackReplay::new(Vec::new(), Vec::new(), true, session_started),
+            FallbackReplay::new(Vec::new(), Vec::new(), cached.is_some(), session_started),
             _guard,
         )
         .await;
@@ -731,6 +759,7 @@ pub async fn handle_session(
                 machine.close();
                 return;
             }
+            machine.non_client_hello_data_sent_to_direct = !data.is_empty();
             if !data.is_empty()
                 && write_counted(&mut direct, &data, &state.counters, true)
                     .await
@@ -1024,7 +1053,7 @@ async fn run_fallback_connect(
             state.counters.inc_fallback_failures(1);
             tracing::debug!(error = %describe_upstream_error(&error), "fallback upstream connection failed");
             if replay.from_cache {
-                cache_remove(&state, target);
+                cache_remove(&state, &machine);
             }
             machine.close();
             return;
@@ -1136,14 +1165,33 @@ async fn finish_relay(
             state.counters.inc_aborted_conns(1);
             machine.close();
         }
-        Err(RelayError::Io { direction, .. }) => {
+        Err(RelayError::Io {
+            direction,
+            kind,
+            operation,
+            ..
+        }) => {
             state.counters.inc_relay_errors(1);
             state.counters.inc_aborted_conns(1);
             let direct_path = machine.state == SessionState::Relay && !machine.fallback_used;
-            let committed =
-                machine.server_bytes_committed || machine.non_client_hello_data_sent_to_direct;
+            let committed = machine.server_bytes_committed
+                || machine.non_client_hello_data_sent_to_direct
+                || matches!(
+                    operation,
+                    RelayOperation::Read {
+                        client_data_sent: true
+                    }
+                );
             if direction == RelayDirection::Upstream && direct_path && committed {
                 state.counters.inc_retry_suppressed_unsafe_replay(1);
+                if machine.gateway_probe
+                    && matches!(operation, RelayOperation::Read { .. })
+                    && kind == std::io::ErrorKind::ConnectionReset
+                    && !machine.server_bytes_committed
+                    && upstream_first_byte_after.is_none()
+                {
+                    cache_record(&state, machine.target, FailureKind::GatewayReset);
+                }
             }
             machine.close();
         }

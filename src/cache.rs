@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {
     Reset,
+    GatewayReset,
     Timeout,
 }
 
@@ -17,6 +18,7 @@ impl FailureKind {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "reset" => Some(Self::Reset),
+            "gateway_reset" => Some(Self::GatewayReset),
             "timeout" => Some(Self::Timeout),
             _ => None,
         }
@@ -25,6 +27,7 @@ impl FailureKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Reset => "reset",
+            Self::GatewayReset => "gateway_reset",
             Self::Timeout => "timeout",
         }
     }
@@ -58,7 +61,7 @@ pub struct FailureCache {
     max_entries: usize,
     reset_ttl: Duration,
     timeout_ttl: Duration,
-    entries: std::collections::HashMap<SocketAddr, Entry>,
+    entries: std::collections::HashMap<(SocketAddr, bool), Entry>,
     clock: u64,
     hits: u64,
     inserts: u64,
@@ -95,24 +98,34 @@ impl FailureCache {
 
     fn ttl_for(&self, kind: FailureKind) -> Duration {
         match kind {
-            FailureKind::Reset => self.reset_ttl,
+            FailureKind::Reset | FailureKind::GatewayReset => self.reset_ttl,
             FailureKind::Timeout => self.timeout_ttl,
         }
     }
 
     /// Returns true when the target is cached and still fresh.
     pub fn lookup(&mut self, target: SocketAddr, now: Instant) -> Option<FailureKind> {
-        if let Some(entry) = self.entries.get(&target) {
+        self.lookup_scoped(target, false, now)
+    }
+
+    pub fn lookup_scoped(
+        &mut self,
+        target: SocketAddr,
+        gateway_probe: bool,
+        now: Instant,
+    ) -> Option<FailureKind> {
+        let key = (target, gateway_probe);
+        if let Some(entry) = self.entries.get(&key) {
             let expired = now >= entry.recorded_at + entry.ttl;
             if expired {
-                self.entries.remove(&target);
+                self.entries.remove(&key);
                 self.expirations += 1;
                 return None;
             }
             let kind = entry.kind;
             self.hits += 1;
             self.clock += 1;
-            if let Some(e) = self.entries.get_mut(&target) {
+            if let Some(e) = self.entries.get_mut(&key) {
                 e.last_used = self.clock;
             }
             return Some(kind);
@@ -129,7 +142,8 @@ impl FailureCache {
             ttl,
             last_used: self.clock,
         };
-        if self.entries.insert(target, entry).is_none() {
+        let key = (target, kind == FailureKind::GatewayReset);
+        if self.entries.insert(key, entry).is_none() {
             self.inserts += 1;
         }
         self.purge_expired(now);
@@ -153,7 +167,7 @@ impl FailureCache {
     }
 
     pub fn success(&mut self, target: SocketAddr) {
-        self.entries.remove(&target);
+        self.remove(target);
     }
 
     pub fn purge_expired(&mut self, now: Instant) {
@@ -172,7 +186,11 @@ impl FailureCache {
     }
 
     pub fn remove(&mut self, target: SocketAddr) -> bool {
-        self.entries.remove(&target).is_some()
+        self.remove_scoped(target, false)
+    }
+
+    pub fn remove_scoped(&mut self, target: SocketAddr, gateway_probe: bool) -> bool {
+        self.entries.remove(&(target, gateway_probe)).is_some()
     }
 
     pub fn snapshot(&mut self, now: Instant) -> CacheSnapshot {
@@ -180,7 +198,7 @@ impl FailureCache {
         let mut entries: Vec<_> = self
             .entries
             .iter()
-            .map(|(target, e)| CacheSnapshotEntry {
+            .map(|((target, _), e)| CacheSnapshotEntry {
                 target: *target,
                 kind: e.kind,
                 remaining_ms: (e.recorded_at + e.ttl)

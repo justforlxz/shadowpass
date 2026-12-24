@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,9 +29,16 @@ impl fmt::Display for RelayDirection {
 }
 
 #[derive(Debug)]
+pub enum RelayOperation {
+    Read { client_data_sent: bool },
+    Write,
+}
+
+#[derive(Debug)]
 pub enum RelayError {
     Io {
         direction: RelayDirection,
+        operation: RelayOperation,
         kind: io::ErrorKind,
         message: String,
     },
@@ -47,9 +54,10 @@ impl RelayError {
         }
     }
 
-    fn io(direction: RelayDirection, error: io::Error) -> Self {
+    fn io(direction: RelayDirection, error: io::Error, operation: RelayOperation) -> Self {
         Self::Io {
             direction,
+            operation,
             kind: error.kind(),
             message: error.to_string(),
         }
@@ -63,6 +71,7 @@ impl fmt::Display for RelayError {
                 direction,
                 kind,
                 message,
+                ..
             } => write!(f, "relay io error on {direction}: {kind:?}: {message}"),
             Self::IdleTimeout => write!(f, "relay idle timeout"),
             Self::Shutdown => write!(f, "relay cancelled by shutdown"),
@@ -125,6 +134,7 @@ where
     let (upstream_read, upstream_write) = tokio::io::split(upstream);
 
     let activity = Arc::new(AtomicU64::new(0));
+    let client_data_sent = AtomicBool::new(false);
     let mut c2u = Box::pin(copy_loop(
         client_read,
         upstream_write,
@@ -134,6 +144,7 @@ where
             counters,
             activity: activity.clone(),
             first_upstream_us: None,
+            client_data_sent: &client_data_sent,
             relay_started,
         },
     ));
@@ -146,6 +157,7 @@ where
             counters,
             activity: activity.clone(),
             first_upstream_us: Some(first_upstream_us.clone()),
+            client_data_sent: &client_data_sent,
             relay_started,
         },
     ));
@@ -233,6 +245,7 @@ where
 }
 
 struct CopyContext<'a> {
+    client_data_sent: &'a AtomicBool,
     counters: &'a Counters,
     activity: Arc<AtomicU64>,
     first_upstream_us: Option<Arc<AtomicU64>>,
@@ -253,17 +266,19 @@ where
     let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
     let mut total = 0_u64;
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|error| RelayError::io(direction, error))?;
+        let read = reader.read(&mut buffer).await.map_err(|error| {
+            let operation = RelayOperation::Read {
+                client_data_sent: ctx.client_data_sent.load(Ordering::Relaxed),
+            };
+            RelayError::io(direction, error, operation)
+        })?;
         ctx.activity.fetch_add(1, Ordering::Relaxed);
         if read == 0 {
             ctx.counters.inc_half_closes(1);
             writer
                 .shutdown()
                 .await
-                .map_err(|error| RelayError::io(direction, error))?;
+                .map_err(|error| RelayError::io(direction, error, RelayOperation::Write))?;
             return Ok(total);
         }
         if let Some(first_upstream_us) = &ctx.first_upstream_us {
@@ -284,13 +299,17 @@ where
             let written = writer
                 .write(&buffer[offset..read])
                 .await
-                .map_err(|error| RelayError::io(direction, error))?;
+                .map_err(|error| RelayError::io(direction, error, RelayOperation::Write))?;
             if written == 0 {
                 return Err(RelayError::Io {
                     direction,
+                    operation: RelayOperation::Write,
                     kind: io::ErrorKind::WriteZero,
                     message: "write returned zero".to_string(),
                 });
+            }
+            if total == 0 && direction == RelayDirection::Client {
+                ctx.client_data_sent.store(true, Ordering::Relaxed);
             }
             offset += written;
             total = total.saturating_add(written as u64);

@@ -6,7 +6,9 @@ use std::process::{Command, Stdio};
 use ipnet::IpNet;
 use serde::Serialize;
 
-use crate::config::{builtin_exclude_cidrs, Config, PriorityConfig, MANAGED_COMMENT};
+use crate::config::{
+    builtin_exclude_cidrs, Config, GatewayConfig, PriorityConfig, MANAGED_COMMENT,
+};
 use crate::platform::linux::SELF_MARK;
 
 pub const KERNEL_NAT_PRIORITY_FLOOR_EXCLUSIVE: i32 = -200;
@@ -47,6 +49,7 @@ pub enum FirewallError {
 
 #[derive(Debug, Clone)]
 pub struct FirewallSpec {
+    pub gateway: Option<GatewayConfig>,
     pub table: String,
     pub chain: String,
     pub listen_v4: SocketAddr,
@@ -64,6 +67,7 @@ impl FirewallSpec {
     pub fn from_config(cfg: &Config) -> Self {
         Self {
             table: cfg.firewall.table.clone(),
+            gateway: cfg.gateway.clone(),
             chain: cfg.firewall.chain.clone(),
             listen_v4: cfg.listener.address,
             listen_v6: cfg.effective_v6_listener(),
@@ -110,6 +114,10 @@ pub struct ChainDetail {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum RuleDescriptor {
+    OtherInterfaceReturn(String),
+    NonIpv4Return,
+    OutsideSourceReturn(ipnet::Ipv4Net),
+    LocalReturn,
     MarkReturn(u32),
     UidReturn(u32),
     DaddrReturn(String),
@@ -434,6 +442,29 @@ fn descriptors_equivalent(expected: &RuleDescriptor, actual: &RuleDescriptor) ->
     }
 }
 
+fn gateway_guard(condition: &serde_json::Value) -> Option<RuleDescriptor> {
+    let left = &condition["left"];
+    let right = &condition["right"];
+    match condition["op"].as_str()? {
+        "!=" if left["meta"]["key"] == "iifname" => Some(RuleDescriptor::OtherInterfaceReturn(
+            right.as_str()?.to_owned(),
+        )),
+        "!=" if left["meta"]["key"] == "nfproto" && (right == "ipv4" || right == 2) => {
+            Some(RuleDescriptor::NonIpv4Return)
+        }
+        "!=" if left["payload"]["protocol"] == "ip" && left["payload"]["field"] == "saddr" => Some(
+            RuleDescriptor::OutsideSourceReturn(prefix_to_string(right)?.parse().ok()?),
+        ),
+        "==" if left["fib"]["result"] == "type"
+            && left["fib"]["flags"] == serde_json::json!(["daddr"])
+            && (right == "local" || right == 2) =>
+        {
+            Some(RuleDescriptor::LocalReturn)
+        }
+        _ => None,
+    }
+}
+
 fn descriptor_from_expr(expr: &serde_json::Value, comment: Option<&str>) -> RuleDescriptor {
     let mut mark: Option<u32> = None;
     let mut skuid: Option<u32> = None;
@@ -445,6 +476,13 @@ fn descriptor_from_expr(expr: &serde_json::Value, comment: Option<&str>) -> Rule
     let Some(items) = expr.as_array() else {
         return RuleDescriptor::Other(serde_json::to_string(expr).unwrap_or_default());
     };
+    if let [condition, counter, verdict] = items.as_slice() {
+        if counter.get("counter").is_some() && verdict.get("return").is_some() {
+            if let Some(guard) = gateway_guard(&condition["match"]) {
+                return guard;
+            }
+        }
+    }
     for item in items {
         if item.get("counter").is_some() {
             continue;
@@ -752,17 +790,29 @@ pub fn expected_rules(spec: &FirewallSpec) -> Vec<RuleDescriptor> {
     for uid in uids {
         rules.push(RuleDescriptor::UidReturn(uid));
     }
+    append_capture_rules(spec, &mut rules, None);
+    rules
+}
+
+fn append_capture_rules(
+    spec: &FirewallSpec,
+    rules: &mut Vec<RuleDescriptor>,
+    gateway: Option<&GatewayConfig>,
+) {
+    let ipv4_only = gateway.is_some();
+    let to_port = gateway.map_or(spec.listen_port, |gateway| gateway.address.port());
     let mut excludes: Vec<IpNet> = builtin_exclude_cidrs();
     excludes.extend(spec.exclude_cidrs.iter().copied());
     let mut seen = HashSet::new();
     for cidr in excludes {
-        if !seen.insert(cidr) {
+        if (ipv4_only && matches!(cidr, IpNet::V6(_))) || !seen.insert(cidr) {
             continue;
         }
         rules.push(RuleDescriptor::DaddrReturn(cidr.to_string()));
     }
     let mut port_excludes: Vec<u16> = Vec::new();
     port_excludes.push(spec.listen_port);
+    port_excludes.push(to_port);
     port_excludes.push(spec.upstream.port());
     port_excludes.extend(spec.exclude_ports.iter().copied());
     port_excludes.sort_unstable();
@@ -770,19 +820,19 @@ pub fn expected_rules(spec: &FirewallSpec) -> Vec<RuleDescriptor> {
     for port in port_excludes {
         rules.push(RuleDescriptor::DportReturn(port));
     }
-    rules.push(RuleDescriptor::AddrPortReturn {
-        addr: spec.listen_v4.ip().to_string(),
-        port: spec.listen_v4.port(),
-    });
-    rules.push(RuleDescriptor::AddrPortReturn {
-        addr: spec.listen_v6.ip().to_string(),
-        port: spec.listen_v6.port(),
-    });
-    rules.push(RuleDescriptor::AddrPortReturn {
-        addr: spec.upstream.ip().to_string(),
-        port: spec.upstream.port(),
-    });
+    for endpoint in [spec.listen_v4, spec.listen_v6, spec.upstream] {
+        if !ipv4_only || endpoint.is_ipv4() {
+            rules.push(RuleDescriptor::AddrPortReturn {
+                addr: endpoint.ip().to_string(),
+                port: endpoint.port(),
+            });
+        }
+    }
     let mut capture_ports = spec.capture_ports.clone();
+    if let Some(gateway) = gateway {
+        capture_ports.extend_from_slice(&gateway.connect_ports);
+        capture_ports.extend_from_slice(&gateway.probe_ports);
+    }
     capture_ports.sort_unstable();
     capture_ports.dedup();
     if spec.capture_cidrs.is_empty() {
@@ -790,7 +840,7 @@ pub fn expected_rules(spec: &FirewallSpec) -> Vec<RuleDescriptor> {
             rules.push(RuleDescriptor::Redirect {
                 addr: None,
                 port: *port,
-                to_port: spec.listen_port,
+                to_port,
                 comment: Some("capture".to_string()),
             });
         }
@@ -799,17 +849,51 @@ pub fn expected_rules(spec: &FirewallSpec) -> Vec<RuleDescriptor> {
         cidrs.sort_by_key(|c| c.to_string());
         cidrs.dedup();
         for cidr in &cidrs {
+            if ipv4_only && matches!(cidr, IpNet::V6(_)) {
+                continue;
+            }
             for port in &capture_ports {
                 rules.push(RuleDescriptor::Redirect {
                     addr: Some(cidr.to_string()),
                     port: *port,
-                    to_port: spec.listen_port,
+                    to_port,
                     comment: Some("capture".to_string()),
                 });
             }
         }
     }
-    rules
+}
+
+struct ChainPlan<'a> {
+    name: &'a str,
+    hook: &'static str,
+    priority: i32,
+    rules: Vec<RuleDescriptor>,
+}
+
+fn chain_plans(spec: &FirewallSpec, priority: i32) -> Vec<ChainPlan<'_>> {
+    let mut plans = vec![ChainPlan {
+        name: &spec.chain,
+        hook: "output",
+        priority,
+        rules: expected_rules(spec),
+    }];
+    if let Some(gateway) = &spec.gateway {
+        let mut rules = vec![
+            RuleDescriptor::OtherInterfaceReturn(gateway.interface.clone()),
+            RuleDescriptor::NonIpv4Return,
+            RuleDescriptor::OutsideSourceReturn(gateway.source),
+            RuleDescriptor::LocalReturn,
+        ];
+        append_capture_rules(spec, &mut rules, Some(gateway));
+        plans.push(ChainPlan {
+            name: "prerouting",
+            hook: "prerouting",
+            priority: -101,
+            rules,
+        });
+    }
+    plans
 }
 
 fn ip_prefix_for_text(address: &str) -> &'static str {
@@ -822,6 +906,14 @@ fn ip_prefix_for_text(address: &str) -> &'static str {
 
 fn render_rule_script(rule: &RuleDescriptor) -> Option<String> {
     match rule {
+        RuleDescriptor::OtherInterfaceReturn(name) => {
+            Some(format!("iifname != \"{name}\" counter return"))
+        }
+        RuleDescriptor::NonIpv4Return => Some("meta nfproto != ipv4 counter return".into()),
+        RuleDescriptor::OutsideSourceReturn(net) => {
+            Some(format!("ip saddr != {net} counter return"))
+        }
+        RuleDescriptor::LocalReturn => Some("fib daddr type local counter return".into()),
         RuleDescriptor::MarkReturn(mark) => Some(format!("meta mark 0x{mark:x} counter return")),
         RuleDescriptor::UidReturn(uid) => Some(format!("meta skuid {uid} counter return")),
         RuleDescriptor::DaddrReturn(addr) => Some(format!(
@@ -871,16 +963,18 @@ pub fn gen_ruleset(spec: &FirewallSpec, priority: i32, replace_existing: bool) -
         "add table inet {} {{ comment \"{}\"; }}\n",
         spec.table, MANAGED_COMMENT
     ));
-    script.push_str(&format!(
-        "add chain inet {} {} {{ type nat hook output priority {}; policy accept; }}\n",
-        spec.table, spec.chain, priority
-    ));
-    for rule in expected_rules(spec) {
-        if let Some(body) = render_rule_script(&rule) {
-            script.push_str(&format!(
-                "add rule inet {} {} {}\n",
-                spec.table, spec.chain, body
-            ));
+    for plan in chain_plans(spec, priority) {
+        script.push_str(&format!(
+            "add chain inet {} {} {{ type nat hook {} priority {}; policy accept; }}\n",
+            spec.table, plan.name, plan.hook, plan.priority
+        ));
+        for rule in plan.rules {
+            if let Some(body) = render_rule_script(&rule) {
+                script.push_str(&format!(
+                    "add rule inet {} {} {}\n",
+                    spec.table, plan.name, body
+                ));
+            }
         }
     }
     script
@@ -907,20 +1001,40 @@ pub fn validate_table_structure(
         .iter()
         .filter(|c| c.family == "inet" && c.table == spec.table)
         .collect();
-    if chains.len() != 1 {
+    let plans = chain_plans(spec, expected_priority);
+    if chains.len() != plans.len() {
         return Err(FirewallError::StructureMismatch {
             table: spec.table.clone(),
             detail: format!(
-                "expected exactly 1 chain, found {}: {:?}",
+                "expected exactly {} chains, found {}: {:?}",
+                plans.len(),
                 chains.len(),
                 chains.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
             ),
         });
     }
-    let chain = chains[0];
-    if chain.name != spec.chain
-        || chain.chain_type.as_deref() != Some("nat")
-        || chain.hook.as_deref() != Some("output")
+    for plan in plans {
+        let chain = chains
+            .iter()
+            .find(|chain| chain.name == plan.name)
+            .ok_or_else(|| FirewallError::StructureMismatch {
+                table: spec.table.clone(),
+                detail: format!("missing chain {}", plan.name),
+            })?;
+        validate_chain(snap, spec, chain, plan)?;
+    }
+    Ok(())
+}
+
+fn validate_chain(
+    snap: &RulesetSnapshot,
+    spec: &FirewallSpec,
+    chain: &ChainDetail,
+    plan: ChainPlan<'_>,
+) -> Result<(), FirewallError> {
+    let expected_priority = plan.priority;
+    if chain.chain_type.as_deref() != Some("nat")
+        || chain.hook.as_deref() != Some(plan.hook)
         || chain.policy.as_deref() != Some("accept")
     {
         return Err(FirewallError::StructureMismatch {
@@ -944,24 +1058,13 @@ pub fn validate_table_structure(
             ),
         });
     }
-    let rules: Vec<&RuleInfo> = snap
+    let actual: Vec<_> = snap
         .rules
         .iter()
-        .filter(|r| r.family == "inet" && r.table == spec.table)
+        .filter(|r| r.family == "inet" && r.table == spec.table && r.chain == plan.name)
+        .map(|rule| &rule.descriptor)
         .collect();
-    for rule in &rules {
-        if rule.chain != spec.chain {
-            return Err(FirewallError::StructureMismatch {
-                table: spec.table.clone(),
-                detail: format!(
-                    "rule found in unexpected chain {:?} (expected {:?})",
-                    rule.chain, spec.chain
-                ),
-            });
-        }
-    }
-    let actual: Vec<RuleDescriptor> = rules.iter().map(|r| r.descriptor.clone()).collect();
-    let expected = expected_rules(spec);
+    let expected = plan.rules;
     if actual.len() != expected.len()
         || !actual
             .iter()
@@ -1161,6 +1264,7 @@ mod tests {
 
     fn spec() -> FirewallSpec {
         FirewallSpec {
+            gateway: None,
             table: "shadowpass".into(),
             chain: "output".into(),
             listen_v4: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17890),

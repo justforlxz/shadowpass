@@ -40,6 +40,17 @@ exclude_uids = []
 exclude_cidrs = []
 exclude_ports = []
 
+# Optional downstream IPv4 TCP interception. Uncomment the whole section
+# and replace the interface, subnet and primary LAN address before use.
+# Both lists extend capture_ports on the gateway only. Keep them disjoint.
+# Use capture_ports = [443] above for local HTTPS and only these five LAN ports.
+# [gateway]
+# interface = "lan0"
+# source = "10.77.0.0/24"
+# address = "10.77.0.1:27891"
+# probe_ports = [80, 443, 7824, 8080, 993]
+# connect_ports = []
+
 [probe]
 # Direct connect timeout before falling back to the upstream proxy.
 connect_timeout_ms = 1000
@@ -58,7 +69,8 @@ timeout_ttl_seconds = 60
 
 [logging]
 level = "info"
-# When false (default), target addresses and SNI are redacted in logs.
+# Enable to log source and original destination IPs and ports at info level.
+# Debug logging also includes TLS SNI when this is enabled.
 log_targets = false
 
 [control]

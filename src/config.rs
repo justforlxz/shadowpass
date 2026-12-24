@@ -15,6 +15,8 @@ pub const MANAGED_COMMENT: &str = "managed-by=shadowpass";
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub listener: ListenerConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<GatewayConfig>,
     pub upstream: UpstreamConfig,
     pub firewall: FirewallConfig,
     pub probe: ProbeConfig,
@@ -24,6 +26,18 @@ pub struct Config {
     pub control: ControlConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayConfig {
+    pub interface: String,
+    pub source: ipnet::Ipv4Net,
+    pub address: std::net::SocketAddrV4,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connect_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probe_ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -261,6 +275,59 @@ impl Config {
 
         // firewall
         let fw = &self.firewall;
+        if let Some(gateway) = &self.gateway {
+            if !fw.enabled || fw.chain == "prerouting" {
+                return inv("gateway requires firewall.enabled and a separate output chain name");
+            }
+            let name = &gateway.interface;
+            if name.is_empty()
+                || name.len() >= libc::IFNAMSIZ
+                || matches!(name.as_str(), "lo" | "." | "..")
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+            {
+                return inv("gateway.interface must be a single LAN interface name");
+            }
+            let ip = gateway.address.ip();
+            if ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || gateway.address.port() == 0
+            {
+                return inv(
+                    "gateway.address must specify the interface primary IPv4 and a nonzero port",
+                );
+            }
+            if self.upstream.address == gateway.address.into()
+                || fw.capture_ports.contains(&gateway.address.port())
+            {
+                return inv(
+                    "gateway.address conflicts with the upstream endpoint or a capture port",
+                );
+            }
+            if gateway.source.prefix_len() == 0 || gateway.source != gateway.source.trunc() {
+                return inv("gateway.source must be a canonical IPv4 subnet or /32, excluding /0");
+            }
+            if gateway
+                .probe_ports
+                .iter()
+                .any(|port| gateway.connect_ports.contains(port))
+            {
+                return inv("gateway.probe_ports and gateway.connect_ports must not overlap");
+            }
+            for &port in gateway.connect_ports.iter().chain(&gateway.probe_ports) {
+                if matches!(port, 0 | 53)
+                    || port == v4.port()
+                    || port == gateway.address.port()
+                    || port == self.upstream.address.port()
+                    || fw.exclude_ports.contains(&port)
+                {
+                    return inv("gateway port is reserved or excluded");
+                }
+            }
+        }
         if !is_valid_nft_ident(&fw.table) {
             return inv("firewall.table must match [A-Za-z0-9_]{1,32}");
         }
@@ -386,6 +453,8 @@ impl PriorityConfig {
 /// Serializable snapshot used by `status`/`check-config`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<GatewayConfig>,
     pub listener: SocketAddr,
     pub listener_v6: SocketAddr,
     pub upstream: SocketAddr,
@@ -401,6 +470,7 @@ pub struct ConfigSummary {
 impl Config {
     pub fn summary(&self) -> ConfigSummary {
         ConfigSummary {
+            gateway: self.gateway.clone(),
             listener: self.listener.address,
             listener_v6: self.effective_v6_listener(),
             upstream: self.upstream.address,
