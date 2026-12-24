@@ -11,6 +11,9 @@ The implementation is intentionally narrow for stage 1: no TLS MITM, no local CA
 - `tests/integration.rs` — module integration tests against the mocks.
 - `scripts/` — netns end-to-end script, performance harness, Python mock helpers, TLS/HTTP probes.
 - `deploy/shadowpass.service` — hardened systemd unit.
+- `deploy/Containerfile` — multi-stage container image (`builder`, default `runtime`, and `e2e` test target).
+- `deploy/podman.md` — podman build, isolated smoke test, host transparent-capture commands and caveats.
+- `scripts/podman-e2e.sh` / `scripts/podman-e2e-inner.sh` — rootless podman isolated smoke test (host driver and in-container scenario).
 - `config/shadowpass.example.toml` — annotated example configuration.
 - `docs/NETWORK-PATH-INVESTIGATION.md` — stage 0 network-path architecture and constraints.
 - `docs/TEST-REPORT.md` — gate outputs, module test matrix, netns e2e results and evidence summary.
@@ -135,6 +138,34 @@ shadowpass --config /etc/shadowpass/config.toml firewall remove
 - Installation/replacement uses a single atomic batch (`delete table` + adds when replacing an owned table, or add-only when missing); read-back verifies ownership, chain priority and the expected rule descriptor sequence. If read-back verification fails, the daemon rolls back by deleting the table it just installed and reports the compound error. On daemon shutdown the table is removed only after structure validation; `deploy/shadowpass.service` also has an ownership/structure-checked `ExecStopPost` best-effort cleanup for abnormal exits.
 - Capture defaults to none; UDP, DNS (port 53), fallback listener traffic, self listener port and the upstream proxy connection are never captured.
 
+## Run with podman
+
+Build the image and run the rootless isolated smoke test (no host network/nftables changes):
+
+```sh
+podman build -f deploy/Containerfile -t shadowpass:local .
+bash scripts/podman-e2e.sh
+```
+
+The `runtime` stage (default build target) contains `/usr/bin/shadowpass`, `/usr/bin/sp-mock`, `/etc/shadowpass/config.toml` and `nftables`; the `e2e` stage adds `curl`/`python3`/`iproute2` and the in-container scenario. The script runs a `--network=none --cap-add=NET_ADMIN` container with mock origins, the `sp-mock` HTTP CONNECT proxy and the daemon, drives plain `curl` (no `--proxy`) against captured direct/fallback ports, asserts the `inet shadowpass` table, stats deltas and fallback path, and compares read-only host `ip rule`/route/link/addr (and `nft list ruleset` when readable) snapshots before and after. It exits 77 (SKIP) when podman or a working OCI runtime cannot create a container.
+
+**Reference-host note**: the plain `bash scripts/podman-e2e.sh` invocation on the reference host is an honest SKIP (RC=77: the image builds, then the runtime probe fails under the host's crun 1.14.4). The passing container run requires an explicit `SP_PODMAN_RUNTIME` override pointing at a documented crun 1.21 binary (source, sha256 and architecture in `deploy/podman.md`). The passing run reports `SUMMARY pass=32 fail=0`, `host-state-unchanged` and `PODMAN_E2E OK host_checks=4 container_pass=32 container_fail=0`; see `deploy/podman.md` and `experiments/evidence/podman-e2e.log`.
+
+Transparent interception of **host** traffic requires rootful podman: a rootless container with `--network=host` lacks `CAP_NET_ADMIN` in the host network namespace. Rootless and rootful podman use separate image stores by default, so prepare the host config and put the image in rootful storage before starting the container:
+
+```sh
+sudo install -Dm0644 config/shadowpass.example.toml /etc/shadowpass/config.toml
+sudo podman build -f deploy/Containerfile -t shadowpass:local .
+# or reuse the rootless build: podman save shadowpass:local | sudo podman load
+sudo podman run -d --name shadowpass --network=host --cap-add=NET_ADMIN \
+  --security-opt no-new-privileges \
+  -v /etc/shadowpass/config.toml:/etc/shadowpass/config.toml:ro \
+  --tmpfs /run/shadowpass:rw,mode=0750 \
+  shadowpass:local run
+```
+
+`meta skuid` rules match host UIDs in the host network namespace, so put the external proxy's host UID in `firewall.exclude_uids`. Host capture and live Mihomo coexistence are not exercised by the test script; see `deploy/podman.md` for the `/run/shadowpass` control-socket options, `shadowpass status`/`stats` access, the nftables 1.1.x (Debian trixie) requirement for JSON table comments, the rootful/rootless image-store caveat, and untested items.
+
 ## Troubleshooting
 
 - **`check-config` fails**: read the validation error; ensure addresses are loopback, ports do not conflict (including capture ports vs listener/upstream), `capture_ports` are set when firewall is enabled (and contains neither port 0, 53, listener nor upstream), and no unsupported keys/auth/protocols are used.
@@ -167,8 +198,13 @@ cargo build --workspace --release
 # Netns end-to-end (rootless unshare -Urn; creates/destroys its own namespace, veth, tables, processes)
 bash scripts/e2e-netns.sh
 
+# Isolated podman smoke test (rootless; --network=none, host state snapshotted read-only)
+bash scripts/podman-e2e.sh
+
 # Performance harness (release binaries; local netns/veth topology; results JSON under ~/.cache/shadowpass/)
 bash scripts/perf-netns.sh --repeats 3 --latency-samples 30 --bulk-seconds 1.0 --conn-seconds 1.0 --concurrency 1,10,100,500
 ```
 
 The e2e script exits 77 (SKIP) if `unshare -Urn` is unavailable; module, mock integration and CLI/firewall tests still pass without root. Live UID exclusion runs when `/etc/subuid` provides a range and `setpriv` plus `unshare --user --map-users` with a second UID are available: e2e case 16 maps UID 1000 for excluded-UID real traffic and case 17 runs the mock proxy itself as UID 1000 to prove fallback proxy outbound to a captured target is not re-captured; both skip conditionally with the real environment reason only when that mapping is unavailable. The reference release e2e run reports 17 cases + 2 cleanup = `PASS=19 FAIL=0 SKIP_OPTIONAL=2` (Mihomo absent, cgroup unimplemented), verified 5/5 times consecutively (`experiments/evidence/e2e-stability.log`); a bounded negative run with proxy exclusion disabled yields accepted delta 2 and fails case 17's strict delta-1 assertion (`experiments/evidence/e2e-negative-proxy-exclusion.log`). Case 13 previously flaked under concurrency because mock origin backlog was 5 and unexcluded proxy outbound recursed; fixed by backlog 512 and proxy UID exclusion. `cargo machete` is not installed on the reference host and is reported as skipped (not passed). See `docs/TEST-REPORT.md` for the full matrix (currently 119 tests), and `docs/PERFORMANCE-REPORT.md` for measured throughput/latency targets, honest misses (direct ≥90% baseline not met at conc 1/500 in the final run), overhead and next-step suggestions; perf was not rerun in round 4 because relay behavior did not change.
+
+The podman smoke test uses rootless podman with a private `--network=none` container and locks nothing on the host; it exits 77 (SKIP) if podman is absent or the host OCI runtime cannot create a container (a distribution crun 1.14.4 relative-mount bug was seen; `SP_PODMAN_RUNTIME` selects a working crun). The reference run with rootless podman 5.2.5 and a crun 1.21 runtime override reports `SUMMARY pass=32 fail=0`, `host-state-unchanged` and `PODMAN_E2E OK host_checks=4 container_pass=32 container_fail=0` (`experiments/evidence/podman-e2e.log`); host transparent capture via rootful podman was not run and is documented only.
