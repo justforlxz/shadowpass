@@ -571,7 +571,10 @@ async fn failure_cache_domain_hit_skips_client_hello_on_second_target() {
     .await;
     let stats = state.counters.snapshot();
     assert_eq!(stats.direct_attempts, 2);
-    assert_eq!(stats.cache_records, 2);
+    assert_eq!(
+        stats.cache_records, 1,
+        "a domain hit inherits the entry instead of counting a probe record"
+    );
     assert_eq!(stats.cache_hits, 1);
     assert_eq!(
         origin_b.stats().client_hello_bytes,

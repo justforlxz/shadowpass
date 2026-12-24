@@ -8,7 +8,9 @@ use ipnet::IpNet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::cache::{CachedFailure, FailureEvent, FailureKind, FailureReason, FailureSource};
+use crate::cache::{
+    CachedFailure, DomainCacheHit, FailureEvent, FailureKind, FailureReason, FailureSource,
+};
 use crate::config::Config;
 use crate::observability::{redact_sni, redact_target, sanitize_token};
 use crate::relay::{relay_bidirectional_with_metrics, RelayDirection, RelayError};
@@ -341,11 +343,26 @@ fn cache_lookup(state: &SharedState, target: SocketAddr) -> Option<CachedFailure
     lock_cache(&state.cache).lookup_detail(target, std::time::Instant::now())
 }
 
-fn cache_lookup_domain(state: &SharedState, domain: &str) -> Option<(CachedFailure, SocketAddr)> {
+fn cache_lookup_domain(state: &SharedState, domain: &str) -> Option<DomainCacheHit> {
     if !state.cache_enabled() {
         return None;
     }
     lock_cache(&state.cache).lookup_domain(domain, std::time::Instant::now())
+}
+
+// Inherited entries are not probe failures, so they leave `cache_records`
+// unchanged; the domain hit is counted by `cache_hits` instead.
+fn cache_record_inherited(
+    state: &SharedState,
+    target: SocketAddr,
+    reason: FailureReason,
+    sni: Option<&str>,
+    expires_at: Instant,
+) {
+    if !state.cache_enabled() {
+        return;
+    }
+    lock_cache(&state.cache).record_inherited(target, reason, sni, expires_at, Instant::now());
 }
 
 fn cache_record(state: &SharedState, target: SocketAddr, reason: FailureReason, sni: Option<&str>) {
@@ -855,9 +872,16 @@ pub async fn handle_session(
             let ch_payload = buffer[..consumed].to_vec();
             let sni_domain = info.sni.clone();
             if let Some(domain) = info.sni.as_deref() {
-                if let Some((cached, matched)) = cache_lookup_domain(&state, domain) {
+                if let Some(hit) = cache_lookup_domain(&state, domain) {
+                    let cached = &hit.cached;
                     state.counters.inc_cache_hits(1);
-                    cache_record(&state, target, cached.reason, Some(domain));
+                    cache_record_inherited(
+                        &state,
+                        target,
+                        cached.reason,
+                        Some(domain),
+                        hit.expires_at,
+                    );
                     tracing::debug!(failure = cached.kind.as_str(), "failure domain cache hit");
                     drop(direct);
                     machine.fallback_used = true;
@@ -883,7 +907,7 @@ pub async fn handle_session(
                             FailureSource::CacheHit,
                             Some(domain.to_string()),
                         )
-                        .with_cache_entry(matched),
+                        .with_cache_entry(hit.target),
                         _guard,
                     )
                     .await;
@@ -954,7 +978,7 @@ pub async fn handle_session(
                 + Duration::from_millis(probe_cfg.server_first_byte_timeout_ms);
             enum FirstOutcome {
                 Data(Vec<u8>),
-                Closed,
+                Closed { eof: bool },
                 Timeout,
                 Shutdown,
             }
@@ -962,9 +986,9 @@ pub async fn handle_session(
                 _ = state.wait_shutdown() => FirstOutcome::Shutdown,
                 result = direct.read(&mut direct_buffer) => {
                     match result {
-                        Ok(0) => FirstOutcome::Closed,
+                        Ok(0) => FirstOutcome::Closed { eof: true },
                         Ok(read) => FirstOutcome::Data(direct_buffer[..read].to_vec()),
-                        Err(_) => FirstOutcome::Closed,
+                        Err(_) => FirstOutcome::Closed { eof: false },
                     }
                 }
                 _ = tokio::time::sleep_until(first_deadline) => FirstOutcome::Timeout,
@@ -1021,19 +1045,19 @@ pub async fn handle_session(
                     )
                     .await;
                 }
-                FirstOutcome::Closed => {
+                FirstOutcome::Closed { eof } => {
                     state.counters.inc_probe_rst_or_eof_before_first_byte(1);
-                    let decision = machine.on_direct_probe_failure(ProbeFailure::Reset);
+                    let (probe_failure, reason) = if eof {
+                        (ProbeFailure::Eof, FailureReason::Eof)
+                    } else {
+                        (ProbeFailure::Reset, FailureReason::Reset)
+                    };
+                    let decision = machine.on_direct_probe_failure(probe_failure);
                     drop(direct);
                     match decision {
                         ProbeDecision::Fallback(_) => {
                             state.counters.inc_retry_allowed(1);
-                            cache_record(
-                                &state,
-                                target,
-                                FailureReason::Reset,
-                                sni_domain.as_deref(),
-                            );
+                            cache_record(&state, target, reason, sni_domain.as_deref());
                             run_fallback_connect(
                                 state.clone(),
                                 machine,
@@ -1043,7 +1067,7 @@ pub async fn handle_session(
                                     ch_payload,
                                     trailing,
                                     session_started,
-                                    FailureReason::Reset,
+                                    reason,
                                     FailureSource::DirectProbeFailed,
                                     sni_domain.clone(),
                                 ),

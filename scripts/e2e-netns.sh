@@ -398,8 +398,8 @@ max_early_data_bytes = 4096
 [cache]
 enabled = true
 max_entries = 256
-reset_ttl_seconds = 1
-timeout_ttl_seconds = 1
+reset_ttl_seconds = 2
+timeout_ttl_seconds = 2
 persist_path = "$WORK/failures.jsonl"
 history_max_entries = 256
 
@@ -842,7 +842,7 @@ case10() {
     numeq "attempt2 fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa1 ))" 1
     numeq "attempt2 proxy_target_count_delta" "$(( $(proxy_count "$PROXY_MAIN" "$target") - pc0 ))" 2
 
-    sleep 1.15
+    sleep 2.15
     local da2 ch2 fa2 cr2 body3
     da2=$(main_stat direct_attempts)
     ch2=$(main_stat cache_hits)
@@ -1271,27 +1271,38 @@ case18() {
     cr1=$(main_stat cache_records)
     fa1=$(main_stat fallback_attempts)
     out=$(python3 "$https" --target "$t_b" --sni "$sni" --path / --expect OK 2>&1) || true
-    sleep 0.25
+    sleep 0.1
     if [[ "$out" != *"OK"* ]]; then
         case_fail "attempt2 response missing OK: $out"
     fi
     numeq "attempt2 direct_attempts_delta" "$(( $(main_stat direct_attempts) - da1 ))" 1
     numeq "attempt2 cache_hits_delta" "$(( $(main_stat cache_hits) - ch1 ))" 1
-    numeq "attempt2 cache_records_delta" "$(( $(main_stat cache_records) - cr1 ))" 1
+    numeq "attempt2 cache_records_delta" "$(( $(main_stat cache_records) - cr1 ))" 0
     numeq "attempt2 fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa1 ))" 1
     numeq "attempt2 origin_b accepted_delta" "$(( $(o_field rst_domain_b accepted_connections) - acc_b0 ))" 1
     numeq "attempt2 origin_b client_hello_bytes" "$(o_field rst_domain_b client_hello_bytes)" 0
 
-    local da2 ch2
+    local hit_export rem_a rem_b
+    hit_export=$("$SP_BIN" --config "$CFG" cache export 2>&1) || case_fail "cache export after attempt2 failed: $hit_export"
+    rem_a=$(jq -r --arg t "$t_a" '.export.failures[] | select(.target==$t) | .remaining_ms' <<<"$hit_export" | head -n1)
+    rem_b=$(jq -r --arg t "$t_b" '.export.failures[] | select(.target==$t) | .remaining_ms' <<<"$hit_export" | head -n1)
+    if [[ -z "$rem_a" || -z "$rem_b" || "$rem_b" -gt "$rem_a" ]]; then
+        case_fail "attempt2 inherited remaining_ms exceeds the first entry: a=$rem_a b=$rem_b"
+    fi
+
+    sleep 1.7
+    local da2 ch2 cr2
     da2=$(main_stat direct_attempts)
     ch2=$(main_stat cache_hits)
+    cr2=$(main_stat cache_records)
     out=$(python3 "$https" --target "$t_b" --sni "$sni" --path / --expect OK 2>&1) || true
-    sleep 0.25
+    sleep 0.1
     if [[ "$out" != *"OK"* ]]; then
         case_fail "attempt3 response missing OK: $out"
     fi
-    numeq "attempt3 direct_attempts_delta" "$(( $(main_stat direct_attempts) - da2 ))" 0
-    numeq "attempt3 cache_hits_delta" "$(( $(main_stat cache_hits) - ch2 ))" 1
+    numeq "attempt3 direct_attempts_delta" "$(( $(main_stat direct_attempts) - da2 ))" 1
+    numeq "attempt3 cache_hits_delta" "$(( $(main_stat cache_hits) - ch2 ))" 0
+    numeq "attempt3 cache_records_delta" "$(( $(main_stat cache_records) - cr2 ))" 1
 
     export_json=$("$SP_BIN" --config "$CFG" cache export 2>&1) || case_fail "cache export failed: $export_json"
     echo "export sample: $(jq -c '{active_entries:.export.active_entries,history_entries:.export.history_entries,persist_configured:.export.persist_configured,domains:.export.domains,failures:.export.failures}' <<<"$export_json")"
@@ -1299,7 +1310,7 @@ case18() {
     domain_hits=$(jq -r --arg d "$sni" '.export.domains[] | select(.domain==$d) | .cache_hits' <<<"$export_json" | head -n1)
     domain_targets=$(jq -r --arg d "$sni" '.export.domains[] | select(.domain==$d) | .targets' <<<"$export_json" | head -n1)
     numeq "export domain events" "${domain_events:-0}" 3
-    numeq "export domain cache_hits" "${domain_hits:-0}" 2
+    numeq "export domain cache_hits" "${domain_hits:-0}" 1
     numeq "export domain targets" "${domain_targets:-0}" 2
     if ! jq -e --arg d "$sni" --arg t "$t_b" '.export.failures[] | select(.domain==$d and .target==$t and .cache_hits>=1)' <<<"$export_json" >/dev/null; then
         case_fail "export missing domain+target failure row for $sni $t_b"

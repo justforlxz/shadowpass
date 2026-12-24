@@ -117,6 +117,13 @@ pub struct CachedFailure {
     pub sni: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DomainCacheHit {
+    pub cached: CachedFailure,
+    pub target: SocketAddr,
+    pub expires_at: Instant,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheSnapshotEntry {
     pub target: SocketAddr,
@@ -414,19 +421,15 @@ impl FailureCache {
 
     /// Finds a fresh cache entry recorded for the same TLS SNI, regardless of
     /// which address the failure was first observed on.
-    pub fn lookup_domain(
-        &mut self,
-        domain: &str,
-        now: Instant,
-    ) -> Option<(CachedFailure, SocketAddr)> {
+    pub fn lookup_domain(&mut self, domain: &str, now: Instant) -> Option<DomainCacheHit> {
         let normalized = normalize_domain(domain)?;
         self.purge_expired(now);
-        let matched = self
+        let (matched, expires_at) = self
             .entries
             .iter()
             .filter(|(_, entry)| entry.sni.as_deref() == Some(normalized.as_str()))
-            .max_by_key(|(_, entry)| entry.recorded_at)
-            .map(|(addr, _)| *addr)?;
+            .max_by_key(|(_, entry)| entry.recorded_at + entry.ttl)
+            .map(|(addr, entry)| (*addr, entry.recorded_at + entry.ttl))?;
         let entry = self.entries.get(&matched)?;
         let cached = CachedFailure {
             kind: entry.kind,
@@ -438,7 +441,11 @@ impl FailureCache {
         if let Some(e) = self.entries.get_mut(&matched) {
             e.last_used = self.clock;
         }
-        Some((cached, matched))
+        Some(DomainCacheHit {
+            cached,
+            target: matched,
+            expires_at,
+        })
     }
 
     pub fn record(&mut self, target: SocketAddr, kind: FailureKind, now: Instant) {
@@ -454,6 +461,39 @@ impl FailureCache {
         now: Instant,
     ) {
         let ttl = self.ttl_for(kind);
+        self.insert_entry(target, kind, reason, sni, ttl, now);
+    }
+
+    /// Records a failure for a target on the deadline of an existing entry, so
+    /// a domain hit on another address never extends the fixed window.
+    /// Returns false when the deadline has already passed.
+    pub fn record_inherited(
+        &mut self,
+        target: SocketAddr,
+        reason: FailureReason,
+        sni: Option<&str>,
+        expires_at: Instant,
+        now: Instant,
+    ) -> bool {
+        let Some(ttl) = expires_at.checked_duration_since(now) else {
+            return false;
+        };
+        if ttl.is_zero() {
+            return false;
+        }
+        self.insert_entry(target, reason.kind(), reason, sni, ttl, now);
+        true
+    }
+
+    fn insert_entry(
+        &mut self,
+        target: SocketAddr,
+        kind: FailureKind,
+        reason: FailureReason,
+        sni: Option<&str>,
+        ttl: Duration,
+        now: Instant,
+    ) {
         self.clock += 1;
         let entry = Entry {
             kind,
@@ -961,10 +1001,11 @@ mod tests {
             now,
         );
         assert_eq!(c.lookup(second, now), None);
-        let (cached, matched) = c.lookup_domain("example.test", now).expect("domain hit");
-        assert_eq!(cached.kind, FailureKind::Reset);
-        assert_eq!(matched, first);
-        assert_eq!(cached.sni.as_deref(), Some("example.test"));
+        let hit = c.lookup_domain("example.test", now).expect("domain hit");
+        assert_eq!(hit.expires_at, now + Duration::from_secs(300));
+        assert_eq!(hit.cached.kind, FailureKind::Reset);
+        assert_eq!(hit.target, first);
+        assert_eq!(hit.cached.sni.as_deref(), Some("example.test"));
         // target lookup still carries the domain and reason
         let detail = c.lookup_detail(first, now).expect("target hit");
         assert_eq!(detail.sni.as_deref(), Some("example.test"));
@@ -991,6 +1032,63 @@ mod tests {
             .is_none());
         assert!(c.lookup_domain("other.example.test", now).is_none());
         assert!(c.lookup_domain("   ", now).is_none());
+    }
+
+    #[test]
+    fn domain_hits_inherit_deadline_and_expire_on_the_original_window() {
+        let t0 = Instant::now();
+        let mut c = FailureCache::new(10, Duration::from_secs(5), Duration::from_secs(30));
+        let a = addr_at([192, 0, 2, 10], 443);
+        let b = addr_at([192, 0, 2, 11], 443);
+        let sni = "fixed.example.test";
+        c.record_with(a, FailureKind::Reset, FailureReason::Reset, Some(sni), t0);
+        let deadline = t0 + Duration::from_secs(5);
+        for step in 1..=4_u64 {
+            let at = t0 + Duration::from_secs(step);
+            let hit = c.lookup_domain(sni, at).expect("domain hit inside window");
+            assert_eq!(hit.expires_at, deadline);
+            assert!(c.record_inherited(b, hit.cached.reason, Some(sni), hit.expires_at, at));
+            let snapshot = c.snapshot(at);
+            assert_eq!(snapshot.entries.len(), 2);
+            for entry in &snapshot.entries {
+                assert!(entry.remaining_ms <= (5 - step) * 1000);
+            }
+        }
+        assert!(c
+            .lookup_domain(sni, deadline + Duration::from_secs(1))
+            .is_none());
+        let export = c.export(deadline + Duration::from_secs(1), 1_000, None);
+        assert_eq!(export.active_entries, 0);
+    }
+
+    #[test]
+    fn record_inherited_rejects_expired_deadlines() {
+        let now = Instant::now();
+        let mut c = cache(10);
+        let target = addr(1);
+        assert!(!c.record_inherited(
+            target,
+            FailureReason::Reset,
+            Some("x.example.test"),
+            now,
+            now
+        ));
+        assert!(!c.record_inherited(
+            target,
+            FailureReason::Reset,
+            Some("x.example.test"),
+            now,
+            now + Duration::from_millis(1)
+        ));
+        assert!(c.is_empty());
+        assert!(c.record_inherited(
+            target,
+            FailureReason::Reset,
+            Some("x.example.test"),
+            now + Duration::from_millis(5),
+            now
+        ));
+        assert_eq!(c.len(), 1);
     }
 
     #[test]

@@ -145,7 +145,7 @@ REQUIRED = {
     "gates-phase3.log": [
         r"== cargo fmt --all -- --check ==",
         r"== RUSTC_WRAPPER=\$HOME/\.local/bin/sccache cargo clippy --workspace --all-targets --all-features -- -D warnings ==",
-        r"test result: ok\. 115 passed; 0 failed",
+        r"test result: ok\. 117 passed; 0 failed",
         r"test result: ok\. 16 passed; 0 failed",
         r"test result: ok\. 4 passed; 0 failed",
         r"SKIP: cargo-machete is not installed",
