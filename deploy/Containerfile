@@ -1,0 +1,66 @@
+# syntax=docker/dockerfile:1
+#
+# Multi-stage image for shadowpass.
+#
+#   podman build -f deploy/Containerfile -t shadowpass:local .
+#       -> default target "runtime": production image (no test tooling)
+#   podman build -f deploy/Containerfile --target e2e -t shadowpass:e2e .
+#       -> "e2e": runtime plus curl/python3/iproute2 and the mock helper used by
+#          scripts/podman-e2e.sh
+#
+# The builder stage compiles the workspace from source so the image can be
+# reproduced from the repository alone (no prebuilt target/ artifacts are
+# committed or copied from the host). The runtime image only carries the
+# release binaries, the example config and nftables/ca-certificates.
+
+FROM docker.io/library/rust:1-slim-bookworm AS builder
+
+# aws-lc-sys (rustls crypto backend) needs CMake plus a C toolchain.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake make \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --workspace --release --locked
+
+# Debian trixie ships nftables 1.1.x; bookworm's 1.0.6 omits the table
+# comment from `nft -j list ruleset`, which breaks the daemon's ownership
+# read-back verification.
+FROM docker.io/library/debian:trixie-slim AS runtime-base
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nftables ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/target/release/shadowpass /usr/bin/shadowpass
+COPY --from=builder /build/target/release/sp-mock /usr/bin/sp-mock
+COPY config/shadowpass.example.toml /etc/shadowpass/config.toml
+
+RUN mkdir -p /run/shadowpass && chmod 0750 /run/shadowpass
+
+# The daemon needs CAP_NET_ADMIN to manage the nftables table of its own
+# network namespace and to set SO_MARK on its sockets. Container root is the
+# simplest way to carry that capability: with rootless podman it is mapped to
+# the invoking unprivileged host user, not to host root. For host-network
+# transparent capture see deploy/podman.md (rootful podman required).
+USER root
+
+ENTRYPOINT ["/usr/bin/shadowpass"]
+CMD ["run"]
+
+FROM runtime-base AS e2e
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl python3 iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY scripts/mock_http_origin.py /usr/local/lib/shadowpass/mock_http_origin.py
+COPY scripts/podman-e2e-inner.sh /usr/local/bin/podman-e2e-inner.sh
+RUN chmod 0755 /usr/local/bin/podman-e2e-inner.sh
+
+ENTRYPOINT ["/bin/bash"]
+CMD ["/usr/local/bin/podman-e2e-inner.sh"]
+
+FROM runtime-base AS runtime
