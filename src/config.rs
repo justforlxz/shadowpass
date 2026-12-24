@@ -125,6 +125,18 @@ pub struct CacheConfig {
     pub max_entries: usize,
     pub reset_ttl_seconds: u64,
     pub timeout_ttl_seconds: u64,
+    #[serde(default = "default_cache_persist_path")]
+    pub persist_path: PathBuf,
+    #[serde(default = "default_cache_history_max_entries")]
+    pub history_max_entries: usize,
+}
+
+fn default_cache_persist_path() -> PathBuf {
+    PathBuf::from("/var/lib/shadowpass/failures.jsonl")
+}
+
+fn default_cache_history_max_entries() -> usize {
+    1024
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -249,6 +261,15 @@ impl Config {
         }
         if self.cache.reset_ttl_seconds == 0 || self.cache.timeout_ttl_seconds == 0 {
             return inv("cache TTL values must be > 0");
+        }
+        if self.cache.enabled && self.cache.history_max_entries == 0 {
+            return inv("cache.history_max_entries must be > 0");
+        }
+        if !self.cache.persist_path.as_os_str().is_empty() && !self.cache.persist_path.is_absolute()
+        {
+            return inv(
+                "cache.persist_path must be absolute or empty (empty disables persistence)",
+            );
         }
 
         // logging
@@ -396,10 +417,17 @@ pub struct ConfigSummary {
     pub mark: u32,
     pub capture_ports: Vec<u16>,
     pub control_socket: String,
+    pub cache_persist_path: Option<String>,
+    pub cache_history_max_entries: usize,
 }
 
 impl Config {
     pub fn summary(&self) -> ConfigSummary {
+        let cache_persist_path = if self.cache.persist_path.as_os_str().is_empty() {
+            None
+        } else {
+            Some(self.cache.persist_path.display().to_string())
+        };
         ConfigSummary {
             listener: self.listener.address,
             listener_v6: self.effective_v6_listener(),
@@ -411,6 +439,8 @@ impl Config {
             mark: SELF_MARK,
             capture_ports: self.firewall.capture_ports.clone(),
             control_socket: self.control.socket_path.display().to_string(),
+            cache_persist_path,
+            cache_history_max_entries: self.cache.history_max_entries,
         }
     }
 }
@@ -577,5 +607,42 @@ level = "info"
 
     fn valid_custom_priority() -> String {
         valid_toml().replace("priority = \"auto\"", "priority = -120")
+    }
+
+    #[test]
+    fn cache_history_and_persistence_defaults() {
+        let cfg = Config::from_toml(&valid_toml()).unwrap();
+        assert_eq!(
+            cfg.cache.persist_path,
+            PathBuf::from("/var/lib/shadowpass/failures.jsonl")
+        );
+        assert_eq!(cfg.cache.history_max_entries, 1024);
+        assert_eq!(
+            cfg.summary().cache_persist_path.as_deref(),
+            Some("/var/lib/shadowpass/failures.jsonl")
+        );
+
+        let disabled = valid_toml().replace(
+            "timeout_ttl_seconds = 30",
+            "timeout_ttl_seconds = 30\npersist_path = \"\"\nhistory_max_entries = 32",
+        );
+        let cfg = Config::from_toml(&disabled).unwrap();
+        assert!(cfg.cache.persist_path.as_os_str().is_empty());
+        assert_eq!(cfg.cache.history_max_entries, 32);
+        assert_eq!(cfg.summary().cache_persist_path, None);
+    }
+
+    #[test]
+    fn rejects_relative_persist_path_and_zero_history() {
+        let t = valid_toml().replace(
+            "timeout_ttl_seconds = 30",
+            "timeout_ttl_seconds = 30\npersist_path = \"relative/failures.jsonl\"",
+        );
+        assert!(Config::from_toml(&t).is_err());
+        let t = valid_toml().replace(
+            "timeout_ttl_seconds = 30",
+            "timeout_ttl_seconds = 30\nhistory_max_entries = 0",
+        );
+        assert!(Config::from_toml(&t).is_err());
     }
 }

@@ -2,7 +2,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use shadowpass::cache::FailureSource;
 use shadowpass::config::Config;
+use shadowpass::control::{handle_request, ControlRequest};
 use shadowpass::mock::{MockOrigin, MockProxy, MockProxyConfig, MockProxyMode, OriginBehavior};
 use shadowpass::runtime::{ActiveConnectionGuard, SharedState};
 use shadowpass::session::handle_session;
@@ -44,6 +46,7 @@ enabled = true
 max_entries = 64
 reset_ttl_seconds = 1
 timeout_ttl_seconds = 1
+persist_path = ""
 
 [logging]
 level = "info"
@@ -505,6 +508,277 @@ async fn failure_cache_skips_direct_for_ttl_then_reprobes() {
     assert_eq!(stats.cache_hits, 1);
     assert_eq!(stats.fallback_attempts, 3);
     assert_eq!(stats.fallback_successes, 3);
+}
+fn temp_persist_path(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "shadowpass-it-{}-{tag}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir.join("failures.jsonl")
+}
+
+#[tokio::test]
+async fn failure_cache_domain_hit_skips_client_hello_on_second_target() {
+    let origin_a = MockOrigin::start(OriginBehavior::RstAfterClientHello)
+        .await
+        .unwrap();
+    let origin_b = MockOrigin::start(OriginBehavior::RstAfterClientHello)
+        .await
+        .unwrap();
+    let fallback = MockOrigin::start(OriginBehavior::Echo).await.unwrap();
+    let proxy = MockProxy::start(
+        MockProxyConfig::with_mode(MockProxyMode::Ok)
+            .map(origin_a.addr, fallback.addr)
+            .map(origin_b.addr, fallback.addr),
+    )
+    .await
+    .unwrap();
+    let state = SharedState::new(test_config(proxy.addr));
+    let hello = client_hello_stream(Some("example.test"), false);
+
+    let (mut client, _handle) = spawn_session(state.clone(), origin_a.addr).await;
+    client.write_all(&hello).await.unwrap();
+    assert_eq!(
+        read_exact_with_timeout(&mut client, hello.len(), 2000).await,
+        hello
+    );
+    drop(client);
+    wait_for(
+        || state.counters.fallback_successes() == 1,
+        1500,
+        "first fallback",
+    )
+    .await;
+    assert_eq!(origin_a.stats().client_hello_bytes, hello.len() as u64);
+
+    let (mut client_b, _handle_b) = spawn_session(state.clone(), origin_b.addr).await;
+    client_b.write_all(&hello).await.unwrap();
+    assert_eq!(
+        read_exact_with_timeout(&mut client_b, hello.len(), 2000).await,
+        hello
+    );
+    drop(client_b);
+    wait_for(
+        || state.counters.fallback_successes() == 2,
+        1500,
+        "second fallback",
+    )
+    .await;
+    let stats = state.counters.snapshot();
+    assert_eq!(stats.direct_attempts, 2);
+    assert_eq!(stats.cache_records, 2);
+    assert_eq!(stats.cache_hits, 1);
+    assert_eq!(
+        origin_b.stats().client_hello_bytes,
+        0,
+        "domain cache hit must not send the client hello to direct"
+    );
+    assert_eq!(fallback.stats().client_hello_bytes, 2 * hello.len() as u64);
+
+    let (mut client_c, _handle_c) = spawn_session(state.clone(), origin_a.addr).await;
+    client_c.write_all(&hello).await.unwrap();
+    assert_eq!(
+        read_exact_with_timeout(&mut client_c, hello.len(), 2000).await,
+        hello
+    );
+    drop(client_c);
+    wait_for(
+        || state.counters.fallback_successes() == 3,
+        1500,
+        "third fallback",
+    )
+    .await;
+    wait_for(
+        || state.counters.active_connections() == 0,
+        1500,
+        "active zero",
+    )
+    .await;
+    let stats = state.counters.snapshot();
+    assert_eq!(
+        stats.direct_attempts, 2,
+        "target cache hit skips direct connect"
+    );
+    assert_eq!(stats.cache_hits, 2);
+    assert_eq!(origin_a.stats().accepted_connections, 1);
+
+    let response = handle_request(
+        &state,
+        ControlRequest::CacheExport {
+            since_seconds: None,
+        },
+    );
+    assert!(response.ok);
+    let export = response.export.expect("export payload");
+    assert_eq!(export.active_entries, 2);
+    assert_eq!(export.history_entries, 3);
+    let domain_row = export
+        .domains
+        .iter()
+        .find(|row| row.domain == "example.test")
+        .expect("domain aggregation row");
+    assert_eq!(domain_row.targets, 2);
+    assert_eq!(domain_row.events, 3);
+    assert_eq!(domain_row.failures, 1);
+    assert_eq!(domain_row.cache_hits, 2);
+    assert_eq!(domain_row.last_fallback_ok, Some(true));
+    let first_row = export
+        .failures
+        .iter()
+        .find(|row| {
+            row.domain.as_deref() == Some("example.test") && row.target == origin_a.addr.to_string()
+        })
+        .expect("first target row");
+    assert!(first_row.cached);
+    assert_eq!(first_row.events, 2);
+    assert_eq!(first_row.cache_hits, 1);
+    assert_eq!(first_row.last_source, Some(FailureSource::CacheHit));
+    assert_eq!(first_row.last_fallback_ok, Some(true));
+    let second_row = export
+        .failures
+        .iter()
+        .find(|row| {
+            row.domain.as_deref() == Some("example.test") && row.target == origin_b.addr.to_string()
+        })
+        .expect("second target row");
+    assert_eq!(second_row.events, 1);
+    assert_eq!(second_row.last_source, Some(FailureSource::CacheHit));
+    assert_eq!(second_row.cache_hits, 1);
+}
+
+#[tokio::test]
+async fn failure_history_persists_across_restart_and_flush_clears_it() {
+    let persist = temp_persist_path("persist");
+    let origin = MockOrigin::start(OriginBehavior::RstAfterClientHello)
+        .await
+        .unwrap();
+    let fallback = MockOrigin::start(OriginBehavior::Echo).await.unwrap();
+    let proxy = MockProxy::start(
+        MockProxyConfig::with_mode(MockProxyMode::Ok).map(origin.addr, fallback.addr),
+    )
+    .await
+    .unwrap();
+    let mut cfg = test_config(proxy.addr);
+    cfg.cache.persist_path = persist.clone();
+    let state = SharedState::new(cfg.clone());
+    let hello = client_hello_stream(Some("persist.example.test"), false);
+    let (mut client, _handle) = spawn_session(state.clone(), origin.addr).await;
+    client.write_all(&hello).await.unwrap();
+    assert_eq!(
+        read_exact_with_timeout(&mut client, hello.len(), 2000).await,
+        hello
+    );
+    drop(client);
+    wait_for(
+        || state.counters.active_connections() == 0,
+        1500,
+        "active zero",
+    )
+    .await;
+    wait_for(
+        || {
+            std::fs::metadata(&persist)
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false)
+        },
+        1500,
+        "persist file written",
+    )
+    .await;
+    drop(state);
+
+    let restarted = SharedState::new(cfg);
+    let response = handle_request(
+        &restarted,
+        ControlRequest::CacheExport {
+            since_seconds: None,
+        },
+    );
+    assert!(response.ok);
+    let export = response.export.expect("export payload");
+    assert!(export.persist_configured);
+    assert!(!export.persist_degraded);
+    assert_eq!(export.history_entries, 1);
+    let row = &export.failures[0];
+    assert_eq!(row.domain.as_deref(), Some("persist.example.test"));
+    assert_eq!(row.target, origin.addr.to_string());
+    assert_eq!(row.last_source, Some(FailureSource::DirectProbeFailed));
+    assert_eq!(row.last_fallback_ok, Some(true));
+
+    let flushed = handle_request(&restarted, ControlRequest::CacheFlush);
+    assert!(flushed.ok);
+    assert_eq!(flushed.flushed, Some(true));
+    let after = handle_request(
+        &restarted,
+        ControlRequest::CacheExport {
+            since_seconds: None,
+        },
+    );
+    assert_eq!(after.export.expect("export payload").history_entries, 0);
+    let _ = std::fs::remove_dir_all(persist.parent().unwrap());
+}
+
+#[tokio::test]
+async fn unwritable_persist_path_degrades_without_breaking_forwarding() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "shadowpass-it-blocked-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, b"not a directory").expect("blocker file");
+    let persist = blocker.join("failures.jsonl");
+    let origin = MockOrigin::start(OriginBehavior::RstAfterClientHello)
+        .await
+        .unwrap();
+    let fallback = MockOrigin::start(OriginBehavior::Echo).await.unwrap();
+    let proxy = MockProxy::start(
+        MockProxyConfig::with_mode(MockProxyMode::Ok).map(origin.addr, fallback.addr),
+    )
+    .await
+    .unwrap();
+    let mut cfg = test_config(proxy.addr);
+    cfg.cache.persist_path = persist;
+    let state = SharedState::new(cfg);
+    let hello = client_hello_stream(Some("degraded.example.test"), false);
+    let (mut client, _handle) = spawn_session(state.clone(), origin.addr).await;
+    client.write_all(&hello).await.unwrap();
+    assert_eq!(
+        read_exact_with_timeout(&mut client, hello.len(), 2000).await,
+        hello
+    );
+    drop(client);
+    wait_for(
+        || state.counters.fallback_successes() == 1,
+        1500,
+        "fallback",
+    )
+    .await;
+    let response = handle_request(
+        &state,
+        ControlRequest::CacheExport {
+            since_seconds: None,
+        },
+    );
+    assert!(response.ok);
+    let export = response.export.expect("export payload");
+    assert!(export.persist_configured);
+    assert!(export.persist_degraded);
+    assert_eq!(export.history_entries, 1);
+    assert_eq!(
+        export.failures[0].domain.as_deref(),
+        Some("degraded.example.test")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

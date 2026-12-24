@@ -8,7 +8,7 @@ use ipnet::IpNet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::cache::FailureKind;
+use crate::cache::{CachedFailure, FailureEvent, FailureKind, FailureReason, FailureSource};
 use crate::config::Config;
 use crate::observability::{redact_sni, redact_target, sanitize_token};
 use crate::relay::{relay_bidirectional_with_metrics, RelayDirection, RelayError};
@@ -90,6 +90,7 @@ pub fn is_legal_transition(from: SessionState, to: SessionState) -> bool {
             | (ProtocolProbe, DirectCommitted)
             | (ProtocolProbe, Failed)
             | (TlsClientHelloBuffered, DirectProbeWaiting)
+            | (TlsClientHelloBuffered, FallbackConnecting)
             | (TlsClientHelloBuffered, Failed)
             | (DirectProbeWaiting, DirectCommitted)
             | (DirectProbeWaiting, FallbackConnecting)
@@ -333,18 +334,31 @@ fn lock_cache<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn cache_lookup(state: &SharedState, target: SocketAddr) -> Option<FailureKind> {
+fn cache_lookup(state: &SharedState, target: SocketAddr) -> Option<CachedFailure> {
     if !state.cache_enabled() {
         return None;
     }
-    lock_cache(&state.cache).lookup(target, std::time::Instant::now())
+    lock_cache(&state.cache).lookup_detail(target, std::time::Instant::now())
 }
 
-fn cache_record(state: &SharedState, target: SocketAddr, kind: FailureKind) {
+fn cache_lookup_domain(state: &SharedState, domain: &str) -> Option<(CachedFailure, SocketAddr)> {
+    if !state.cache_enabled() {
+        return None;
+    }
+    lock_cache(&state.cache).lookup_domain(domain, std::time::Instant::now())
+}
+
+fn cache_record(state: &SharedState, target: SocketAddr, reason: FailureReason, sni: Option<&str>) {
     if !state.cache_enabled() {
         return;
     }
-    lock_cache(&state.cache).record(target, kind, std::time::Instant::now());
+    lock_cache(&state.cache).record_with(
+        target,
+        reason.kind(),
+        reason,
+        sni,
+        std::time::Instant::now(),
+    );
     state.counters.inc_cache_records(1);
 }
 
@@ -352,6 +366,34 @@ fn cache_success(state: &SharedState, target: SocketAddr) {
     if state.cache_enabled() {
         lock_cache(&state.cache).success(target);
     }
+}
+
+fn cache_success_domain(state: &SharedState, domain: &str) {
+    if state.cache_enabled() {
+        lock_cache(&state.cache).success_domain(domain);
+    }
+}
+
+fn record_failure_event(
+    state: &SharedState,
+    target: SocketAddr,
+    domain: Option<&str>,
+    failure: FailureReason,
+    source: FailureSource,
+    fallback_ok: bool,
+) {
+    if !state.cache_enabled() {
+        return;
+    }
+    let event = FailureEvent {
+        timestamp_unix_ms: crate::cache::unix_time_ms(),
+        target: target.to_string(),
+        domain: domain.map(str::to_string),
+        failure,
+        source,
+        fallback_ok,
+    };
+    lock_cache(&state.cache).record_event(event);
 }
 
 fn cache_remove(state: &SharedState, target: SocketAddr) {
@@ -409,9 +451,9 @@ pub async fn handle_session(
         return;
     }
 
-    if let Some(kind) = cache_lookup(&state, target) {
+    if let Some(cached) = cache_lookup(&state, target) {
         state.counters.inc_cache_hits(1);
-        tracing::debug!(failure = kind.as_str(), "failure cache hit");
+        tracing::debug!(failure = cached.kind.as_str(), "failure cache hit");
         if let Err(error) = machine.transition(SessionState::FallbackConnecting) {
             tracing::error!(
                 from = machine.state.as_str(),
@@ -427,7 +469,15 @@ pub async fn handle_session(
             machine,
             client,
             target,
-            FallbackReplay::new(Vec::new(), Vec::new(), true, session_started),
+            FallbackReplay::new(
+                Vec::new(),
+                Vec::new(),
+                session_started,
+                cached.reason,
+                FailureSource::CacheHit,
+                cached.sni,
+            )
+            .with_cache_entry(target),
             _guard,
         )
         .await;
@@ -468,8 +518,8 @@ pub async fn handle_session(
         Err(ConnectError::Timeout) => {
             state.counters.inc_direct_connect_failures(1);
             state.counters.inc_probe_connect_timeouts(1);
-            let kind = FailureKind::Timeout;
-            cache_record(&state, target, kind);
+            let reason = FailureReason::Timeout;
+            cache_record(&state, target, reason, None);
             if machine.on_direct_connect_failed().is_err() {
                 machine.close();
                 return;
@@ -479,7 +529,14 @@ pub async fn handle_session(
                 machine,
                 client,
                 target,
-                FallbackReplay::new(Vec::new(), Vec::new(), false, session_started),
+                FallbackReplay::new(
+                    Vec::new(),
+                    Vec::new(),
+                    session_started,
+                    reason,
+                    FailureSource::DirectProbeFailed,
+                    None,
+                ),
                 _guard,
             )
             .await;
@@ -488,8 +545,8 @@ pub async fn handle_session(
         Err(ConnectError::Failed(_)) => {
             state.counters.inc_direct_connect_failures(1);
             state.counters.inc_probe_connect_failures(1);
-            let kind = FailureKind::Reset;
-            cache_record(&state, target, kind);
+            let reason = FailureReason::ConnectFailed;
+            cache_record(&state, target, reason, None);
             if machine.on_direct_connect_failed().is_err() {
                 machine.close();
                 return;
@@ -499,7 +556,14 @@ pub async fn handle_session(
                 machine,
                 client,
                 target,
-                FallbackReplay::new(Vec::new(), Vec::new(), false, session_started),
+                FallbackReplay::new(
+                    Vec::new(),
+                    Vec::new(),
+                    session_started,
+                    reason,
+                    FailureSource::DirectProbeFailed,
+                    None,
+                ),
                 _guard,
             )
             .await;
@@ -788,8 +852,45 @@ pub async fn handle_session(
             if trailing_len > 0 {
                 state.counters.inc_early_data_buffered_connections(1);
             }
-            let send_timeout = Duration::from_millis(probe_cfg.server_first_byte_timeout_ms);
             let ch_payload = buffer[..consumed].to_vec();
+            let sni_domain = info.sni.clone();
+            if let Some(domain) = info.sni.as_deref() {
+                if let Some((cached, matched)) = cache_lookup_domain(&state, domain) {
+                    state.counters.inc_cache_hits(1);
+                    cache_record(&state, target, cached.reason, Some(domain));
+                    tracing::debug!(failure = cached.kind.as_str(), "failure domain cache hit");
+                    drop(direct);
+                    machine.fallback_used = true;
+                    if let Err(error) = machine.transition(SessionState::FallbackConnecting) {
+                        tracing::error!(
+                            from = machine.state.as_str(),
+                            to = error.to.as_str(),
+                            "illegal transition"
+                        );
+                        machine.close();
+                        return;
+                    }
+                    run_fallback_connect(
+                        state.clone(),
+                        machine,
+                        client,
+                        target,
+                        FallbackReplay::new(
+                            ch_payload,
+                            trailing,
+                            session_started,
+                            cached.reason,
+                            FailureSource::CacheHit,
+                            Some(domain.to_string()),
+                        )
+                        .with_cache_entry(matched),
+                        _guard,
+                    )
+                    .await;
+                    return;
+                }
+            }
+            let send_timeout = Duration::from_millis(probe_cfg.server_first_byte_timeout_ms);
             let send_result = tokio::select! {
                 _ = state.wait_shutdown() => {
                     state.counters.inc_aborted_conns(1);
@@ -801,16 +902,16 @@ pub async fn handle_session(
             let ch_sent_ok = matches!(&send_result, Ok(Ok(())));
             if !ch_sent_ok {
                 state.counters.inc_probe_rst_or_eof_before_first_byte(1);
-                let failure = if send_result.is_err() {
-                    ProbeFailure::Timeout
+                let (failure, reason) = if send_result.is_err() {
+                    (ProbeFailure::Timeout, FailureReason::ProbeFirstByteTimeout)
                 } else {
-                    ProbeFailure::Reset
+                    (ProbeFailure::Reset, FailureReason::Reset)
                 };
                 let decision = machine.on_direct_probe_failure(failure);
                 match decision {
-                    ProbeDecision::Fallback(kind) => {
+                    ProbeDecision::Fallback(_) => {
                         state.counters.inc_retry_allowed(1);
-                        cache_record(&state, target, kind);
+                        cache_record(&state, target, reason, sni_domain.as_deref());
                         drop(direct);
                         machine.fallback_used = true;
                         let replay_ch = ch_payload;
@@ -819,7 +920,14 @@ pub async fn handle_session(
                             machine,
                             client,
                             target,
-                            FallbackReplay::new(replay_ch, trailing, false, session_started),
+                            FallbackReplay::new(
+                                replay_ch,
+                                trailing,
+                                session_started,
+                                reason,
+                                FailureSource::DirectProbeFailed,
+                                sni_domain.clone(),
+                            ),
                             _guard,
                         )
                         .await;
@@ -876,6 +984,9 @@ pub async fn handle_session(
                         .counters
                         .record_ttfb_latency(session_started.elapsed());
                     cache_success(&state, target);
+                    if let Some(domain) = sni_domain.as_deref() {
+                        cache_success_domain(&state, domain);
+                    }
                     if machine.on_direct_server_byte().is_err() {
                         machine.close();
                         return;
@@ -915,15 +1026,27 @@ pub async fn handle_session(
                     let decision = machine.on_direct_probe_failure(ProbeFailure::Reset);
                     drop(direct);
                     match decision {
-                        ProbeDecision::Fallback(kind) => {
+                        ProbeDecision::Fallback(_) => {
                             state.counters.inc_retry_allowed(1);
-                            cache_record(&state, target, kind);
+                            cache_record(
+                                &state,
+                                target,
+                                FailureReason::Reset,
+                                sni_domain.as_deref(),
+                            );
                             run_fallback_connect(
                                 state.clone(),
                                 machine,
                                 client,
                                 target,
-                                FallbackReplay::new(ch_payload, trailing, false, session_started),
+                                FallbackReplay::new(
+                                    ch_payload,
+                                    trailing,
+                                    session_started,
+                                    FailureReason::Reset,
+                                    FailureSource::DirectProbeFailed,
+                                    sni_domain.clone(),
+                                ),
                                 _guard,
                             )
                             .await;
@@ -943,15 +1066,27 @@ pub async fn handle_session(
                     let decision = machine.on_direct_probe_failure(ProbeFailure::Timeout);
                     drop(direct);
                     match decision {
-                        ProbeDecision::Fallback(kind) => {
+                        ProbeDecision::Fallback(_) => {
                             state.counters.inc_retry_allowed(1);
-                            cache_record(&state, target, kind);
+                            cache_record(
+                                &state,
+                                target,
+                                FailureReason::ProbeFirstByteTimeout,
+                                sni_domain.as_deref(),
+                            );
                             run_fallback_connect(
                                 state.clone(),
                                 machine,
                                 client,
                                 target,
-                                FallbackReplay::new(ch_payload, trailing, false, session_started),
+                                FallbackReplay::new(
+                                    ch_payload,
+                                    trailing,
+                                    session_started,
+                                    FailureReason::ProbeFirstByteTimeout,
+                                    FailureSource::DirectProbeFailed,
+                                    sni_domain.clone(),
+                                ),
                                 _guard,
                             )
                             .await;
@@ -974,23 +1109,36 @@ pub async fn handle_session(
 struct FallbackReplay {
     client_hello: Vec<u8>,
     trailing: Vec<u8>,
-    from_cache: bool,
     session_started: Instant,
+    failure: FailureReason,
+    source: FailureSource,
+    domain: Option<String>,
+    cache_entry: Option<SocketAddr>,
 }
 
 impl FallbackReplay {
     fn new(
         client_hello: Vec<u8>,
         trailing: Vec<u8>,
-        from_cache: bool,
         session_started: Instant,
+        failure: FailureReason,
+        source: FailureSource,
+        domain: Option<String>,
     ) -> Self {
         Self {
             client_hello,
             trailing,
-            from_cache,
             session_started,
+            failure,
+            source,
+            domain,
+            cache_entry: None,
         }
+    }
+
+    fn with_cache_entry(mut self, entry: SocketAddr) -> Self {
+        self.cache_entry = Some(entry);
+        self
     }
 }
 
@@ -1023,9 +1171,20 @@ async fn run_fallback_connect(
         Err(error) => {
             state.counters.inc_fallback_failures(1);
             tracing::debug!(error = %describe_upstream_error(&error), "fallback upstream connection failed");
-            if replay.from_cache {
+            if let Some(entry) = replay.cache_entry {
+                cache_remove(&state, entry);
+            }
+            if replay.source == FailureSource::CacheHit {
                 cache_remove(&state, target);
             }
+            record_failure_event(
+                &state,
+                target,
+                replay.domain.as_deref(),
+                replay.failure,
+                replay.source,
+                false,
+            );
             machine.close();
             return;
         }
@@ -1036,6 +1195,14 @@ async fn run_fallback_connect(
         return;
     }
     state.counters.inc_fallback_successes(1);
+    record_failure_event(
+        &state,
+        target,
+        replay.domain.as_deref(),
+        replay.failure,
+        replay.source,
+        true,
+    );
     if !replay.client_hello.is_empty()
         && write_counted(&mut fallback, &replay.client_hello, &state.counters, true)
             .await
@@ -1176,6 +1343,7 @@ enabled = true
 max_entries = 16
 reset_ttl_seconds = 60
 timeout_ttl_seconds = 90
+persist_path = ""
 [logging]
 level = "info"
 "#;
@@ -1197,6 +1365,7 @@ level = "info"
             (ProtocolProbe, DirectCommitted),
             (ProtocolProbe, Failed),
             (TlsClientHelloBuffered, DirectProbeWaiting),
+            (TlsClientHelloBuffered, FallbackConnecting),
             (TlsClientHelloBuffered, Failed),
             (DirectProbeWaiting, DirectCommitted),
             (DirectProbeWaiting, FallbackConnecting),

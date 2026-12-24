@@ -319,6 +319,8 @@ start_mock_origin rst_ch_18443 "198.51.100.10:18443" rst-after-ch
 for port in 18445 18446 18447 18448 18449; do
     start_mock_origin "rst_ch_$port" "198.51.100.10:$port" rst-after-ch
 done
+start_mock_origin rst_domain_a "198.51.100.10:18451" rst-after-ch
+start_mock_origin rst_domain_b "198.51.100.30:18452" rst-after-ch
 start_mock_origin tls_http "198.51.100.20:18444" tls-http
 start_mock_origin direct_firstbyte "198.51.100.10:18082" rst-after-first --first-byte 90 --rst-delay-ms 150
 start_mock_origin direct_nontls_rst "198.51.100.10:18083" rst-after-first --first-byte 90 --rst-delay-ms 100
@@ -341,6 +343,8 @@ PROXY_CMD=("$SP_MOCK" proxy --listen 127.0.0.1:17891 --mode ok \
     --map 198.51.100.10:18447=198.51.100.20:18444 \
     --map 198.51.100.10:18448=198.51.100.20:18444 \
     --map 198.51.100.10:18449=198.51.100.20:18444 \
+    --map 198.51.100.10:18451=198.51.100.20:18444 \
+    --map 198.51.100.30:18452=198.51.100.20:18444 \
     "--map" "[2001:db8:1::30]:18080=[2001:db8:1::20]:18081")
 if [[ "${SP_E2E_UID_MAP:-0}" == "1" && "${SP_E2E_NEGATIVE_PROXY_EXCLUDE:-0}" != "1" ]]; then
     # Production model: the external upstream (e.g. Mihomo) runs under its own
@@ -378,7 +382,7 @@ table = "shadowpass"
 chain = "output"
 priority = "auto"
 capture_protocols = ["tcp"]
-capture_ports = [18080, 18082, 18083, 18084, 18085, 18086, 18087, 18088, 18089, 18091, 18443, 18445, 18446, 18447, 18448, 18449]
+capture_ports = [18080, 18082, 18083, 18084, 18085, 18086, 18087, 18088, 18089, 18091, 18443, 18445, 18446, 18447, 18448, 18449, 18451, 18452]
 capture_cidrs = ["198.51.100.0/24", "2001:db8:1::/64", "127.0.0.0/8", "10.0.0.0/8"]
 exclude_uids = [1000]
 exclude_cidrs = ["198.51.100.99/32", "203.0.113.0/24"]
@@ -396,6 +400,8 @@ enabled = true
 max_entries = 256
 reset_ttl_seconds = 1
 timeout_ttl_seconds = 1
+persist_path = "$WORK/failures.jsonl"
+history_max_entries = 256
 
 [logging]
 level = "info"
@@ -440,6 +446,7 @@ enabled = true
 max_entries = 64
 reset_ttl_seconds = 1
 timeout_ttl_seconds = 1
+persist_path = "$WORK/failures2.jsonl"
 
 [logging]
 level = "info"
@@ -464,6 +471,14 @@ import raw_tls_probe
 print(len(raw_tls_probe.client_hello("example.test")))
 PY
 )
+sni_ch_len() {
+    python3 - "$BASE_DIR/scripts" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import raw_tls_probe
+print(len(raw_tls_probe.client_hello(sys.argv[2])))
+PY
+}
 EARLY_RECORD_LEN=15
 GET_LEN=$(printf 'GET / HTTP/1.0\r\nHost: example.test\r\nConnection: close\r\n\r\n' | wc -c | tr -d ' ')
 
@@ -576,12 +591,14 @@ case4() {
 # --- case 5: ClientHello fragmentation 1/2/5/arbitrary --------------------
 case5() {
     CASE_FAILED=0
-    local spec port sizes target tag
+    local spec port sizes target tag sni ch_len
     for spec in "18445:1" "18446:2" "18447:5" "18448:13,7,3,1"; do
         port="${spec%%:*}"
         sizes="${spec#*:}"
         target="198.51.100.10:$port"
         tag="rst_ch_$port"
+        sni="fragment-$port.example.test"
+        ch_len=$(sni_ch_len "$sni")
         local d_acc0 d_ch0 d_ch d_f_ch f_ch0 pc0 pc1 f_ch_delta
         d_acc0=$(o_field "$tag" accepted_connections)
         d_ch0=$(o_field "$tag" client_hello_bytes)
@@ -589,7 +606,7 @@ case5() {
         pc0=$(proxy_count "$PROXY_MAIN" "$target")
         local rc=0
         python3 "$BASE_DIR/scripts/raw_tls_probe.py" --target "$target" --mode ch \
-            --chunk-sizes "$sizes" --settle-ms 300 >"$WORK/raw_$port.out" 2>&1 || rc=$?
+            --sni "$sni" --chunk-sizes "$sizes" --settle-ms 300 >"$WORK/raw_$port.out" 2>&1 || rc=$?
         if (( rc != 0 )); then
             case_fail "raw probe port $port rc=$rc: $(cat "$WORK/raw_$port.out")"
         fi
@@ -598,10 +615,10 @@ case5() {
         d_ch=$(( $(o_field "$tag" client_hello_bytes) - d_ch0 ))
         d_f_ch=$(( $(o_field tls_http client_hello_bytes) - f_ch0 ))
         numeq "port=$port direct_accepted_delta" "$(( $(o_field "$tag" accepted_connections) - d_acc0 ))" 1
-        numeq "port=$port direct_ch_bytes_delta" "$d_ch" "$CH_LEN"
-        numeq "port=$port fallback_ch_bytes_delta" "$d_f_ch" "$CH_LEN"
+        numeq "port=$port direct_ch_bytes_delta" "$d_ch" "$ch_len"
+        numeq "port=$port fallback_ch_bytes_delta" "$d_f_ch" "$ch_len"
         numeq "port=$port proxy_count_delta" "$(( pc1 - pc0 ))" 1
-        numeq "port=$port proxy_c2o" "$(proxy_c2o "$PROXY_MAIN" "$target")" "$CH_LEN"
+        numeq "port=$port proxy_c2o" "$(proxy_c2o "$PROXY_MAIN" "$target")" "$ch_len"
     done
     record_case "5 client-hello-fragmentation"
 }
@@ -610,7 +627,10 @@ case5() {
 case6() {
     CASE_FAILED=0
     local target="198.51.100.10:18449"
+    local sni="early.example.test"
+    local ch_len
     local d_app0 f_ch0 pc0 c_buf0 c_exp0 c_dup0 fa0
+    ch_len=$(sni_ch_len "$sni")
     d_app0=$(o_field rst_ch_18449 application_data_bytes)
     f_ch0=$(o_field tls_http client_hello_bytes)
     pc0=$(proxy_count "$PROXY_MAIN" "$target")
@@ -619,16 +639,16 @@ case6() {
     c_dup0=$(main_stat replay_duplicates_prevented)
     fa0=$(main_stat fallback_attempts)
     local rc=0
-    python3 "$BASE_DIR/scripts/raw_tls_probe.py" --target "$target" --mode ch-early \
+    python3 "$BASE_DIR/scripts/raw_tls_probe.py" --target "$target" --mode ch-early --sni "$sni" \
         --settle-ms 300 >"$WORK/raw_early.out" 2>&1 || rc=$?
     if (( rc != 0 )); then
         case_fail "raw early probe rc=$rc: $(cat "$WORK/raw_early.out")"
     fi
     sleep_short
     numeq "direct_app_bytes_delta" "$(( $(o_field rst_ch_18449 application_data_bytes) - d_app0 ))" 0
-    numeq "fallback_ch_bytes_delta" "$(( $(o_field tls_http client_hello_bytes) - f_ch0 ))" "$CH_LEN"
+    numeq "fallback_ch_bytes_delta" "$(( $(o_field tls_http client_hello_bytes) - f_ch0 ))" "$ch_len"
     numeq "proxy_target_count_delta" "$(( $(proxy_count "$PROXY_MAIN" "$target") - pc0 ))" 1
-    numeq "proxy_c2o_exact_once" "$(proxy_c2o "$PROXY_MAIN" "$target")" "$(( CH_LEN + EARLY_RECORD_LEN ))"
+    numeq "proxy_c2o_exact_once" "$(proxy_c2o "$PROXY_MAIN" "$target")" "$(( ch_len + EARLY_RECORD_LEN ))"
     numeq "early_data_buffered_delta" "$(( $(main_stat early_data_buffered_connections) - c_buf0 ))" 1
     numeq "early_data_expanded_delta" "$(( $(main_stat early_data_expanded) - c_exp0 ))" 1
     numeq "replay_duplicates_prevented_delta" "$(( $(main_stat replay_duplicates_prevented) - c_dup0 ))" 1
@@ -639,7 +659,10 @@ case6() {
 # --- case 7: server first byte then RST commits DIRECT, no fallback/replay -
 case7() {
     CASE_FAILED=0
+    local sni="direct-commit.example.test"
+    local ch_len
     local d_acc0 d_ch0 d_rst0 d_app0 fb0 pc0 retry0 cmt0
+    ch_len=$(sni_ch_len "$sni")
     d_acc0=$(o_field direct_firstbyte accepted_connections)
     d_ch0=$(o_field direct_firstbyte client_hello_bytes)
     d_rst0=$(o_field direct_firstbyte rst_after_first_byte)
@@ -649,7 +672,7 @@ case7() {
     cmt0=$(main_stat first_byte_committed_direct)
     pc0=$(proxy_count "$PROXY_MAIN")
     local out rc=0
-    out=$(python3 "$BASE_DIR/scripts/raw_tls_probe.py" --target "198.51.100.10:18082" --mode ch --settle-ms 250 --read-first-byte 2>&1) || rc=$?
+    out=$(python3 "$BASE_DIR/scripts/raw_tls_probe.py" --target "198.51.100.10:18082" --mode ch --sni "$sni" --settle-ms 250 --read-first-byte 2>&1) || rc=$?
     sleep_short
     if (( rc != 0 )); then
         case_fail "raw tls probe rc=$rc output=$out"
@@ -658,7 +681,7 @@ case7() {
         case_fail "client did not receive server first byte 0x5a: $out"
     fi
     numeq "direct_accepted_delta" "$(( $(o_field direct_firstbyte accepted_connections) - d_acc0 ))" 1
-    numeq "direct_ch_bytes_delta" "$(( $(o_field direct_firstbyte client_hello_bytes) - d_ch0 ))" "$CH_LEN"
+    numeq "direct_ch_bytes_delta" "$(( $(o_field direct_firstbyte client_hello_bytes) - d_ch0 ))" "$ch_len"
     numeq "direct_rst_after_first_byte_delta" "$(( $(o_field direct_firstbyte rst_after_first_byte) - d_rst0 ))" 1
     numeq "direct_app_bytes_delta" "$(( $(o_field direct_firstbyte application_data_bytes) - d_app0 ))" 0
     numeq "fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fb0 ))" 0
@@ -1212,6 +1235,104 @@ EOF
     fi
     record_case "15 owned-priority-drift-refused-remove-install"
 }
+# --- case 18: domain-level fallback cache, export, persistence ------------
+case18() {
+    CASE_FAILED=0
+    local sni="case18.example.test"
+    local t_a="198.51.100.10:18451" t_b="198.51.100.30:18452"
+    local https="$BASE_DIR/scripts/tls_https_client.py"
+    local out export_json domain_events domain_hits domain_targets
+
+    local da0 ch0 cr0 fa0 fs0 acc_a0 acc_b0
+    da0=$(main_stat direct_attempts)
+    ch0=$(main_stat cache_hits)
+    cr0=$(main_stat cache_records)
+    fa0=$(main_stat fallback_attempts)
+    fs0=$(main_stat fallback_successes)
+    acc_a0=$(o_field rst_domain_a accepted_connections)
+    acc_b0=$(o_field rst_domain_b accepted_connections)
+    out=$(python3 "$https" --target "$t_a" --sni "$sni" --path / --expect OK 2>&1) || true
+    sleep 0.25
+    if [[ "$out" != *"OK"* ]]; then
+        case_fail "attempt1 response missing OK: $out"
+    fi
+    numeq "attempt1 direct_attempts_delta" "$(( $(main_stat direct_attempts) - da0 ))" 1
+    numeq "attempt1 cache_records_delta" "$(( $(main_stat cache_records) - cr0 ))" 1
+    numeq "attempt1 cache_hits_delta" "$(( $(main_stat cache_hits) - ch0 ))" 0
+    numeq "attempt1 fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa0 ))" 1
+    numeq "attempt1 fallback_successes_delta" "$(( $(main_stat fallback_successes) - fs0 ))" 1
+    numeq "attempt1 origin_a accepted_delta" "$(( $(o_field rst_domain_a accepted_connections) - acc_a0 ))" 1
+    numge "attempt1 origin_a client_hello_bytes" "$(o_field rst_domain_a client_hello_bytes)" 1
+    numeq "attempt1 origin_b untouched" "$(( $(o_field rst_domain_b accepted_connections) - acc_b0 ))" 0
+
+    local da1 ch1 cr1 fa1
+    da1=$(main_stat direct_attempts)
+    ch1=$(main_stat cache_hits)
+    cr1=$(main_stat cache_records)
+    fa1=$(main_stat fallback_attempts)
+    out=$(python3 "$https" --target "$t_b" --sni "$sni" --path / --expect OK 2>&1) || true
+    sleep 0.25
+    if [[ "$out" != *"OK"* ]]; then
+        case_fail "attempt2 response missing OK: $out"
+    fi
+    numeq "attempt2 direct_attempts_delta" "$(( $(main_stat direct_attempts) - da1 ))" 1
+    numeq "attempt2 cache_hits_delta" "$(( $(main_stat cache_hits) - ch1 ))" 1
+    numeq "attempt2 cache_records_delta" "$(( $(main_stat cache_records) - cr1 ))" 1
+    numeq "attempt2 fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa1 ))" 1
+    numeq "attempt2 origin_b accepted_delta" "$(( $(o_field rst_domain_b accepted_connections) - acc_b0 ))" 1
+    numeq "attempt2 origin_b client_hello_bytes" "$(o_field rst_domain_b client_hello_bytes)" 0
+
+    local da2 ch2
+    da2=$(main_stat direct_attempts)
+    ch2=$(main_stat cache_hits)
+    out=$(python3 "$https" --target "$t_b" --sni "$sni" --path / --expect OK 2>&1) || true
+    sleep 0.25
+    if [[ "$out" != *"OK"* ]]; then
+        case_fail "attempt3 response missing OK: $out"
+    fi
+    numeq "attempt3 direct_attempts_delta" "$(( $(main_stat direct_attempts) - da2 ))" 0
+    numeq "attempt3 cache_hits_delta" "$(( $(main_stat cache_hits) - ch2 ))" 1
+
+    export_json=$("$SP_BIN" --config "$CFG" cache export 2>&1) || case_fail "cache export failed: $export_json"
+    echo "export sample: $(jq -c '{active_entries:.export.active_entries,history_entries:.export.history_entries,persist_configured:.export.persist_configured,domains:.export.domains,failures:.export.failures}' <<<"$export_json")"
+    domain_events=$(jq -r --arg d "$sni" '.export.domains[] | select(.domain==$d) | .events' <<<"$export_json" | head -n1)
+    domain_hits=$(jq -r --arg d "$sni" '.export.domains[] | select(.domain==$d) | .cache_hits' <<<"$export_json" | head -n1)
+    domain_targets=$(jq -r --arg d "$sni" '.export.domains[] | select(.domain==$d) | .targets' <<<"$export_json" | head -n1)
+    numeq "export domain events" "${domain_events:-0}" 3
+    numeq "export domain cache_hits" "${domain_hits:-0}" 2
+    numeq "export domain targets" "${domain_targets:-0}" 2
+    if ! jq -e --arg d "$sni" --arg t "$t_b" '.export.failures[] | select(.domain==$d and .target==$t and .cache_hits>=1)' <<<"$export_json" >/dev/null; then
+        case_fail "export missing domain+target failure row for $sni $t_b"
+    fi
+    if ! jq -e '.export.persist_configured == true' <<<"$export_json" >/dev/null; then
+        case_fail "export reports persistence not configured"
+    fi
+    out=$("$SP_BIN" --config "$CFG" cache export --format table 2>&1)
+    if [[ "$out" != *"$sni"* ]]; then
+        case_fail "table export missing domain $sni"
+    fi
+    out=$("$SP_BIN" --config "$CFG" cache export --format table --redact 2>&1)
+    if [[ "$out" == *"$sni"* ]] || [[ "$out" != *"<redacted>"* ]]; then
+        case_fail "redacted table export must not contain the domain"
+    fi
+
+    kill -TERM "$DAEMON" 2>/dev/null
+    wait "$DAEMON" 2>/dev/null || true
+    "$SP_BIN" --config "$CFG" run >"$WORK/daemon_case18.log" 2>&1 &
+    DAEMON=$!
+    PIDS+=($!)
+    if ! wait_daemon "$CFG" "$WORK/status_case18.json"; then
+        case_fail "restarted daemon did not become ready"
+    fi
+    sleep 1.15
+    export_json=$("$SP_BIN" --config "$CFG" cache export 2>&1) || case_fail "cache export after restart failed: $export_json"
+    domain_events=$(jq -r --arg d "$sni" '.export.domains[] | select(.domain==$d) | .events' <<<"$export_json" | head -n1)
+    numge "restart history domain events" "${domain_events:-0}" 3
+    if jq -e --arg d "$sni" '[.export.failures[] | select(.domain==$d) | .cached] | any' <<<"$export_json" >/dev/null; then
+        case_fail "expired ttl entries should not be reported as cached after restart"
+    fi
+    record_case "18 domain-cache-export-persist"
+}
 
 # --- case 16: UID exclusion real traffic with a mapped second UID -----------
 case16() {
@@ -1320,6 +1441,7 @@ case12
 case13
 case14
 case15
+case18
 if [[ "${SP_E2E_UID_MAP:-0}" == "1" ]]; then
     case16
     case17

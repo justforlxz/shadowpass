@@ -57,6 +57,7 @@ enabled = true
 max_entries = 16
 reset_ttl_seconds = 1
 timeout_ttl_seconds = 1
+persist_path = ""
 
 [logging]
 level = "info"

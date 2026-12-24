@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tokio::signal::unix::{signal, SignalKind};
 
+use crate::cache::FailureExport;
 use crate::config::Config;
 use crate::control::{
     bind_control_listener, cleanup_control_socket, ensure_control_dir, send_control_request,
@@ -53,10 +54,25 @@ pub enum Command {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExportFormat {
+    Json,
+    Table,
+}
+
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum CacheAction {
     List,
     Flush,
+    /// Export aggregated failure records from the daemon.
+    Export {
+        #[arg(long, value_enum, default_value_t = ExportFormat::Json)]
+        format: ExportFormat,
+        #[arg(long)]
+        since: Option<u64>,
+        #[arg(long)]
+        redact: bool,
+    },
 }
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
@@ -111,6 +127,14 @@ pub async fn execute(cli: Cli) -> Result<String, CliError> {
         Command::Cache {
             action: CacheAction::Flush,
         } => control_command(&cli.config, ControlRequest::CacheFlush).await,
+        Command::Cache {
+            action:
+                CacheAction::Export {
+                    format,
+                    since,
+                    redact,
+                },
+        } => export_command(&cli.config, format, since, redact).await,
         Command::Firewall {
             action: FirewallAction::Check,
         } => {
@@ -143,6 +167,107 @@ pub async fn execute(cli: Cli) -> Result<String, CliError> {
             Ok(String::new())
         }
     }
+}
+
+async fn export_command(
+    path: &std::path::Path,
+    format: ExportFormat,
+    since: Option<u64>,
+    redact: bool,
+) -> Result<String, CliError> {
+    let cfg = load_config(path)?;
+    let request = ControlRequest::CacheExport {
+        since_seconds: since,
+    };
+    let mut response = send_control_request(&cfg.control.socket_path, &request)
+        .await
+        .map_err(|e| CliError::Control(format!("{}: {e}", cfg.control.socket_path.display())))?;
+    if !response.ok {
+        return Err(CliError::Control(
+            response
+                .error
+                .unwrap_or_else(|| "control request rejected".to_string()),
+        ));
+    }
+    let Some(export) = response.export.as_mut() else {
+        return Err(CliError::Control(
+            "control response missing export payload".to_string(),
+        ));
+    };
+    if redact {
+        redact_export(export);
+    }
+    match format {
+        ExportFormat::Json => pretty(&response),
+        ExportFormat::Table => Ok(render_export_table(export)),
+    }
+}
+
+fn redact_export(export: &mut FailureExport) {
+    for row in &mut export.failures {
+        if row.domain.is_some() {
+            row.domain = Some("<redacted>".to_string());
+        }
+    }
+    for row in &mut export.domains {
+        row.domain = "<redacted>".to_string();
+    }
+}
+
+fn render_export_table(export: &FailureExport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "generated_unix_ms={} active_entries={} history_entries={} history_max_entries={} persist_configured={} persist_degraded={}\n",
+        export.generated_unix_ms,
+        export.active_entries,
+        export.history_entries,
+        export.history_max_entries,
+        export.persist_configured,
+        export.persist_degraded
+    ));
+    out.push_str(&format!("failures={}\n", export.failures.len()));
+    out.push_str("DOMAIN\tTARGET\tFAILURE\tLAST_SOURCE\tEVENTS\tCACHE_HITS\tCACHED\tREMAINING_MS\tLAST_SEEN_UNIX_MS\tLAST_FALLBACK_OK\n");
+    for row in &export.failures {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            row.domain.as_deref().unwrap_or("<none>"),
+            row.target,
+            row.failure.as_str(),
+            row.last_source
+                .map(|source| match source {
+                    crate::cache::FailureSource::DirectProbeFailed => "direct_probe_failed",
+                    crate::cache::FailureSource::CacheHit => "cache_hit",
+                })
+                .unwrap_or("<none>"),
+            row.events,
+            row.cache_hits,
+            row.cached,
+            row.remaining_ms,
+            row.last_seen_unix_ms,
+            row.last_fallback_ok
+                .map(|ok| ok.to_string())
+                .unwrap_or_else(|| "<none>".to_string()),
+        ));
+    }
+    out.push_str(&format!("domains={}\n", export.domains.len()));
+    out.push_str(
+        "DOMAIN\tTARGETS\tEVENTS\tFAILURES\tCACHE_HITS\tLAST_SEEN_UNIX_MS\tLAST_FALLBACK_OK\n",
+    );
+    for row in &export.domains {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            row.domain,
+            row.targets,
+            row.events,
+            row.failures,
+            row.cache_hits,
+            row.last_seen_unix_ms,
+            row.last_fallback_ok
+                .map(|ok| ok.to_string())
+                .unwrap_or_else(|| "<none>".to_string()),
+        ));
+    }
+    out
 }
 
 async fn control_command(
@@ -360,6 +485,36 @@ mod tests {
             }
         );
         assert_eq!(
+            parse(&["shadowpass", "cache", "export"]).command,
+            Command::Cache {
+                action: CacheAction::Export {
+                    format: ExportFormat::Json,
+                    since: None,
+                    redact: false,
+                }
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "shadowpass",
+                "cache",
+                "export",
+                "--format",
+                "table",
+                "--since",
+                "120",
+                "--redact"
+            ])
+            .command,
+            Command::Cache {
+                action: CacheAction::Export {
+                    format: ExportFormat::Table,
+                    since: Some(120),
+                    redact: true,
+                }
+            }
+        );
+        assert_eq!(
             parse(&["shadowpass", "firewall", "check"]).command,
             Command::Firewall {
                 action: FirewallAction::Check
@@ -410,6 +565,7 @@ enabled = false
 max_entries = 4
 reset_ttl_seconds = 10
 timeout_ttl_seconds = 20
+persist_path = ""
 [logging]
 level = "info"
 "#;
@@ -419,5 +575,56 @@ level = "info"
         assert!(rendered.contains("127.0.0.1:17890"));
         let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(parsed["firewall_enabled"], serde_json::Value::Bool(false));
+    }
+    #[test]
+    fn export_table_renders_domains_and_redacts_on_request() {
+        use crate::cache::{
+            DomainSummary, FailureExport, FailureReason, FailureSource, FailureSummary,
+        };
+        let mut export = FailureExport {
+            generated_unix_ms: 1_700_000_000_000,
+            active_entries: 1,
+            history_entries: 1,
+            history_max_entries: 1024,
+            persist_configured: true,
+            persist_degraded: false,
+            cache_hits: 1,
+            cache_inserts: 1,
+            cache_evictions: 0,
+            cache_expirations: 0,
+            failures: vec![FailureSummary {
+                domain: Some("example.test".to_string()),
+                target: "198.51.100.10:443".to_string(),
+                failure: FailureReason::Reset,
+                last_source: Some(FailureSource::DirectProbeFailed),
+                first_seen_unix_ms: 1,
+                last_seen_unix_ms: 2,
+                events: 1,
+                cache_hits: 0,
+                cached: true,
+                remaining_ms: 250_000,
+                last_fallback_ok: Some(true),
+            }],
+            domains: vec![DomainSummary {
+                domain: "example.test".to_string(),
+                targets: 1,
+                events: 1,
+                failures: 1,
+                cache_hits: 0,
+                last_seen_unix_ms: 2,
+                last_fallback_ok: Some(true),
+            }],
+        };
+        let table = render_export_table(&export);
+        assert!(table.contains("example.test"));
+        assert!(table.contains("198.51.100.10:443"));
+        assert!(table.contains("domains=1"));
+
+        redact_export(&mut export);
+        assert_eq!(export.failures[0].domain.as_deref(), Some("<redacted>"));
+        assert_eq!(export.domains[0].domain, "<redacted>");
+        let redacted_table = render_export_table(&export);
+        assert!(!redacted_table.contains("example.test"));
+        assert!(redacted_table.contains("<redacted>"));
     }
 }

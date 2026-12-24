@@ -84,6 +84,8 @@ enabled = true
 max_entries = 1024
 reset_ttl_seconds = 300
 timeout_ttl_seconds = 60
+persist_path = "/var/lib/shadowpass/failures.jsonl"   # "" keeps history in memory only
+history_max_entries = 1024          # bounded JSONL history, oldest lines rolled off
 
 [logging]
 level = "info"
@@ -121,14 +123,24 @@ shadowpass --config /etc/shadowpass/config.toml status
 shadowpass --config /etc/shadowpass/config.toml stats
 shadowpass --config /etc/shadowpass/config.toml cache list
 shadowpass --config /etc/shadowpass/config.toml cache flush
+shadowpass --config /etc/shadowpass/config.toml cache export
+shadowpass --config /etc/shadowpass/config.toml cache export --format table --since 3600
+shadowpass --config /etc/shadowpass/config.toml cache export --redact
 shadowpass --config /etc/shadowpass/config.toml firewall check
 shadowpass --config /etc/shadowpass/config.toml firewall install
 shadowpass --config /etc/shadowpass/config.toml firewall remove
 ```
 
-- `status`, `stats`, `cache list`, and `cache flush` talk to the running daemon's Unix control socket and output JSON.
+- `status`, `stats`, `cache list`, `cache flush`, and `cache export` talk to the running daemon's Unix control socket (directory 0750, socket 0600, root-only) and output JSON.
 - `firewall check` is read-only and reports ownership, planned/current priority, occupied output priorities, legacy iptables usage, the derived lower-bound scope (`priority_lower_bound_scope`: negative route chains only; negative non-route filter chains are not raised), and any error/unsafe condition. It does not modify nftables or Mihomo.
 - `firewall install`/`remove` create or remove only the owned table with the configured ownership comment; `install` probes priority, refuses foreign tables, and applies an atomic batch; `remove` is ownership-checked and safe when the table is absent.
+
+### Failure records and `cache export`
+
+- Every DIRECT probe failure appends a failure event: direct connect failure/timeout, ClientHello reset or EOF before the first byte, and first-byte timeout. The event carries the target `IP:port`, the failure reason (`connect_failed`, `timeout`, `reset`, `eof`, `probe_first_byte_timeout`), the source (`direct_probe_failed` or `cache_hit`), the TLS SNI when one was parsed (`example.test` style, lower-cased, trailing dot stripped) and whether fallback then succeeded. Active entries are indexed both by `SocketAddr` and by domain, so the same SNI behind a different CDN IP still hits the cache; the ClientHello is then never sent to that DIRECT IP. TLS replay semantics are unchanged: the ClientHello is buffered and replayed exactly once to the final upstream, and plaintext application data is never replayed.
+- History is persisted as JSONL (`[cache] persist_path`, default `/var/lib/shadowpass/failures.jsonl`, `""` keeps it in memory only), one event per line, written `0600`, reloaded at startup and bounded by `history_max_entries` with oldest lines compacted off (temporary file plus rename). Corrupt, partial, oversized or non-UTF-8 lines are ignored. An unwritable directory only logs one warning and keeps history in memory (`persist_degraded: true` in the export); forwarding never fails because of it. `cache flush` clears active entries and truncates the persisted history.
+- `cache export [--format json|table] [--since <seconds>] [--redact]` prints per-failure rows (`domain`, `target`, `failure`, `last_source`, first/last seen `unix_ms`, `events`, `cache_hits`, `cached`, `remaining_ms`, `last_fallback_ok`), per-domain aggregates (`targets`, `events`, `failures`, `cache_hits`, `last_seen_unix_ms`, `last_fallback_ok`) and totals (`active_entries`, `history_entries`, `history_max_entries`, `persist_configured`, `persist_degraded`, `cache_hits/inserts/evictions/expirations`). Expired entries stop being cached but stay in the history list until the bound rolls them off.
+- Redaction split: daemon logs keep redacting target and SNI by default (`logging.log_targets = false`), and no fallback event logs plaintext SNI. The export is a control-socket operation only, so it returns the recorded domains to the local root operator; add `--redact` when the output leaves the host (issues, reports, public evidence).
 
 ## Firewall / nftables lifecycle
 
@@ -172,7 +184,7 @@ sudo podman run -d --name shadowpass --network=host --cap-add=NET_ADMIN \
 - **Daemon exits with SO_MARK/capability error**: run with `CAP_NET_ADMIN` (see systemd unit), or set `firewall.enabled = false` for local mock/unit testing without interception. Unprivileged module/mock tests intentionally do not require the mark.
 - **`firewall check` reports foreign table, structure drift, or unsafe priority**: another table named `shadowpass` exists without the ownership comment, the owned table's chain/priority/rules do not match the expected structure, or no free output priority exists earlier than Mihomo / after the derived lower bound (host route/mangle chains, legacy nat). Choose a safe fixed priority only after checking `nft list ruleset`, or stop/rename the conflicting table; never flush the global ruleset. Owned-table structure drift is refused on both install/replace and remove, leaving the table untouched.
 - **Traffic is not intercepted**: verify `firewall.enabled = true`, `capture_ports` contains the destination port, `capture_cidrs` (if non-empty) contains the destination, and destination is not loopback/private/link-local/excluded. Use `firewall check`, `status`, `stats`, and `nft list table inet shadowpass`.
-- **HTTPS/TLS connections**: stage 1 does not decrypt TLS. The parser only inspects the ClientHello to apply safe fallback rules; SNI is only logged/cache-auxiliary and is redacted unless `log_targets = true`.
+- **HTTPS/TLS connections**: stage 1 does not decrypt TLS. The parser only inspects the ClientHello to apply safe fallback rules; SNI is used only as a cache key and for redacted debug logs: it is redacted in logs unless `log_targets = true`, and it is returned in full only by the root-only `cache export` control command (use `--redact` when publishing).
 - **Fallback fails fast / proxy outbound loop**: 407 is reported as authentication unsupported (upstream auth is intentionally unsupported); non-200 statuses are logged (sanitized reason) and counted in stats. Daemon own sockets bypass capture via `SO_MARK 0x5350`; an external proxy's outbound node connections are a separate process and must be excluded via `firewall.exclude_uids` containing the proxy's running UID (verify with `firewall check`/`nft list chain inet shadowpass output`); otherwise captured targets can cause fallback CONNECT recursion. E2e case 17 covers this path and the harness raises the mock origin listen backlog to 512 so concurrent case 13 traffic cannot overflow accept queues.
 - **Latency/stats fields**: `stats` includes `direct_connect_latency`, `fallback_connect_latency`, `tls_handshake_latency`, `ttfb_latency`, `relay_duration_latency` histograms (µs bucket bounds, buckets, count, sum_us, avg_us) alongside existing counters. `tls_handshake_latency` measures session start to first server byte for TLS sessions (the same instant as TLS TTFB for the direct path), not pure TLS protocol handshake completion. Use `shadowpass stats | jq '.stats'`.
 - **Concurrency/limits**: `max_connections` bounds active sessions (default 4096); excess accepts are rejected and counted. On localhost/veth benchmarks, high 500-concurrency runs hit daemon-side fallback HTTP CONNECT response timeouts under the single-process mock proxy (`http_connect_timeouts`/`fallback_failures` match client resets; proxy bytes remain exact for completed tunnels). See `docs/PERFORMANCE-REPORT.md` for measurements, target misses, side analysis and next-step suggestions; `docs/SELF-REVIEW.md` for known caveats.
