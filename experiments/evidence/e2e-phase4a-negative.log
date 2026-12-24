@@ -1,0 +1,8 @@
+# shadowpass phase 4a bounded negative proof (2026-12-24)
+# Method: run case19 with a separate config (config3) that sets
+# [http] replay_non_idempotent = true, so the POST must fall back instead of
+# being suppressed. Proves the case19 suppressed_delta assertion can fail.
+# Command: SP_E2E_NEGATIVE_HTTP_REPLAY=1 bash scripts/e2e-netns.sh
+
+NEGATIVE-PROOF: replay_non_idempotent=true post fallback_delta=1 suppressed_delta=0 proxy_delta=1 rst_delta=1 curl_rc=0 body=FALLBACK_OK
+NEGATIVE-PROOF PASS: with replay_non_idempotent=true the POST falls back, so case19 suppressed_delta=1 assertion would fail

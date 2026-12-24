@@ -24,6 +24,8 @@ pub struct Config {
     pub control: ControlConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
+    #[serde(default)]
+    pub http: HttpConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -116,6 +118,28 @@ pub struct ProbeConfig {
 
 fn default_max_early_data_bytes() -> usize {
     65536
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpConfig {
+    #[serde(default = "default_http_max_header_bytes")]
+    pub max_header_bytes: usize,
+    #[serde(default)]
+    pub replay_non_idempotent: bool,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            max_header_bytes: default_http_max_header_bytes(),
+            replay_non_idempotent: false,
+        }
+    }
+}
+
+fn default_http_max_header_bytes() -> usize {
+    crate::http::DEFAULT_MAX_HEADER_BYTES
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -253,6 +277,9 @@ impl Config {
         }
         if self.probe.max_early_data_bytes < 1024 || self.probe.max_early_data_bytes > 16_777_216 {
             return inv("probe.max_early_data_bytes must be within 1024..=16777216");
+        }
+        if self.http.max_header_bytes < 64 || self.http.max_header_bytes > 65_536 {
+            return inv("http.max_header_bytes must be within 64..=65536");
         }
 
         // cache
@@ -510,6 +537,8 @@ level = "info"
         );
         assert_eq!(cfg.limits.relay_idle_timeout_ms, 0);
         assert!(!cfg.logging.log_targets);
+        assert_eq!(cfg.http.max_header_bytes, 16384);
+        assert!(!cfg.http.replay_non_idempotent);
     }
 
     #[test]

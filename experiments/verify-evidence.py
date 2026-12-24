@@ -150,6 +150,23 @@ REQUIRED = {
         r"test result: ok\. 4 passed; 0 failed",
         r"SKIP: cargo-machete is not installed",
     ],
+    "e2e-phase4a.log": [
+        r"PASS 19 http-first-packet-fallback-safe-replay",
+        r"export sample: .*\"proto\":\"http\"",
+        r"E2E SUMMARY: PASS=21 FAIL=0 SKIP_OPTIONAL=2",
+    ],
+    "e2e-phase4a-negative.log": [
+        r"NEGATIVE-PROOF: replay_non_idempotent=true post fallback_delta=1 suppressed_delta=0",
+        r"NEGATIVE-PROOF PASS: with replay_non_idempotent=true the POST falls back",
+    ],
+    "gates-phase4a.log": [
+        r"== cargo fmt --all -- --check ==",
+        r"== \$RUSTC_WRAPPER cargo clippy --workspace --all-targets --all-features -- -D warnings ==",
+        r"test result: ok\. 127 passed; 0 failed",
+        r"test result: ok\. 20 passed; 0 failed",
+        r"test result: ok\. 4 passed; 0 failed",
+        r"SKIP: cargo-machete is not installed",
+    ],
 }
 
 # Evidence must not carry concrete private addresses or user paths. The

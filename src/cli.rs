@@ -596,6 +596,7 @@ level = "info"
                 domain: Some("example.test".to_string()),
                 target: "198.51.100.10:443".to_string(),
                 failure: FailureReason::Reset,
+                proto: Some(crate::cache::FailureProto::Tls),
                 last_source: Some(FailureSource::DirectProbeFailed),
                 first_seen_unix_ms: 1,
                 last_seen_unix_ms: 2,

@@ -90,6 +90,22 @@ pub enum FailureSource {
     CacheHit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureProto {
+    Tls,
+    Http,
+}
+
+impl FailureProto {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tls => "tls",
+            Self::Http => "http",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FailureEvent {
     pub timestamp_unix_ms: u64,
@@ -98,6 +114,8 @@ pub struct FailureEvent {
     pub failure: FailureReason,
     pub source: FailureSource,
     pub fallback_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<FailureProto>,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +165,8 @@ pub struct FailureSummary {
     pub domain: Option<String>,
     pub target: String,
     pub failure: FailureReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<FailureProto>,
     pub last_source: Option<FailureSource>,
     pub first_seen_unix_ms: u64,
     pub last_seen_unix_ms: u64,
@@ -609,6 +629,7 @@ impl FailureCache {
             domain: Option<String>,
             target: String,
             failure: FailureReason,
+            proto: Option<FailureProto>,
             last_source: Option<FailureSource>,
             first_seen: u64,
             last_seen: u64,
@@ -634,6 +655,7 @@ impl FailureCache {
                 domain,
                 target: event.target.clone(),
                 failure: event.failure,
+                proto: event.proto,
                 first_seen: event.timestamp_unix_ms,
                 last_seen: event.timestamp_unix_ms,
                 last_ts: event.timestamp_unix_ms,
@@ -648,6 +670,7 @@ impl FailureCache {
                 agg.last_ts = event.timestamp_unix_ms;
                 agg.last_seen = event.timestamp_unix_ms;
                 agg.failure = event.failure;
+                agg.proto = event.proto;
                 agg.last_source = Some(event.source);
                 agg.last_fallback_ok = Some(event.fallback_ok);
             }
@@ -670,6 +693,7 @@ impl FailureCache {
                     domain: entry.sni.clone(),
                     target: addr.to_string(),
                     failure: entry.reason,
+                    proto: None,
                     last_source: None,
                     first_seen: now_unix_ms.saturating_sub(age_ms),
                     last_seen: now_unix_ms.saturating_sub(age_ms),
@@ -693,6 +717,7 @@ impl FailureCache {
                     domain: agg.domain,
                     target: agg.target,
                     failure: agg.failure,
+                    proto: agg.proto,
                     last_source: agg.last_source,
                     first_seen_unix_ms: agg.first_seen,
                     last_seen_unix_ms: agg.last_seen,
@@ -823,6 +848,7 @@ mod tests {
             failure,
             source,
             fallback_ok,
+            proto: Some(FailureProto::Tls),
         }
     }
 

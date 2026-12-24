@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod control;
 pub mod firewall;
+pub mod http;
 pub mod mock;
 pub mod observability;
 pub mod platform;

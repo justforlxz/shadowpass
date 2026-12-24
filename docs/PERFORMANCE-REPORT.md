@@ -316,3 +316,30 @@ optional string clone on TLS sessions, and a file append only on failures. The
 stage-1 numbers in §2–§7 remain the reference for the forwarding path; a
 measurable regression on the direct path is not expected, but it is also not
 re-measured here and is therefore not claimed as verified.
+
+## 11. Phase 4a impact (plaintext HTTP first-packet probe)
+
+Phase 4a identifies plaintext HTTP/1.x requests in the probe loop and gates
+their replay, so the only new work sits in the probe path:
+
+- TLS sessions are unchanged: the legacy `parse_client_hello` classification
+  still runs first, and a `NotTls` verdict switches the probe buffer to the HTTP
+  header parser. A TLS ClientHello never enters the HTTP parser.
+- For plaintext HTTP the parser scans at most `http.max_header_bytes` (default
+  16384 bytes) for the `\r\n\r\n` terminator and reads only the request line and
+  the `Host` header of a buffered copy. The scan is a linear byte search over
+  the already-buffered probe data; there is no per-request allocation beyond the
+  extracted method token and host string.
+- `cache_success` is no longer called right after the direct connect succeeds or
+  on the legacy non-TLS path; it is recorded only after the first server byte
+  (or when a relay finishes normally). This removes a cache write from the
+  pre-first-byte window rather than adding one.
+- The steady-state relay loop (`relay.rs`) is untouched, and the HTTP fallback
+  replay sends the same buffered header once through the existing
+  `FallbackReplay` path.
+
+No re-benchmark was run for phase 4a: the added CPU work is a bounded header
+scan on plaintext HTTP probe traffic only, and a measurable regression on the
+direct or TLS paths is not expected. The stage-1 numbers in §2–§7 remain the
+reference for the forwarding path; phase-4a impact is therefore not claimed as
+re-measured.

@@ -41,7 +41,7 @@ enum Command {
     Origin {
         #[arg(long, default_value = "127.0.0.1:0")]
         listen: Option<SocketAddr>,
-        /// echo | echo-delay | rst-before | rst-after-ch | rst-after-first | tls-http | refuse
+        /// echo | echo-delay | rst-before | rst-before-first-byte | rst-after-ch | rst-after-first | tls-http | refuse
         #[arg(long, default_value = "echo")]
         mode: String,
         #[arg(long, default_value_t = 0)]
@@ -78,6 +78,7 @@ fn behavior_from_args(
         "echo" => Ok(OriginBehavior::Echo),
         "echo-delay" => Ok(OriginBehavior::EchoDelayFirstByte { delay_ms }),
         "rst-before" => Ok(OriginBehavior::RstBeforeClientHello),
+        "rst-before-first-byte" => Ok(OriginBehavior::RstBeforeFirstByte),
         "rst-after-ch" => Ok(OriginBehavior::RstAfterClientHello),
         "rst-after-first" => Ok(OriginBehavior::RstAfterFirstByte {
             first_byte,

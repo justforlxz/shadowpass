@@ -9,9 +9,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::cache::{
-    CachedFailure, DomainCacheHit, FailureEvent, FailureKind, FailureReason, FailureSource,
+    CachedFailure, DomainCacheHit, FailureEvent, FailureKind, FailureProto, FailureReason,
+    FailureSource,
 };
 use crate::config::Config;
+use crate::http::{
+    parse_http_request_header, replay_gate, HttpHeaderOutcome, HttpRequestInfo, ReplayGate,
+};
 use crate::observability::{redact_sni, redact_target, sanitize_token};
 use crate::relay::{relay_bidirectional_with_metrics, RelayDirection, RelayError};
 use crate::runtime::{ActiveConnectionGuard, SharedState};
@@ -26,6 +30,7 @@ pub enum SessionState {
     DirectConnecting,
     ProtocolProbe,
     TlsClientHelloBuffered,
+    HttpRequestBuffered,
     DirectProbeWaiting,
     DirectCommitted,
     FallbackConnecting,
@@ -44,6 +49,7 @@ impl SessionState {
             Self::DirectConnecting => "direct_connecting",
             Self::ProtocolProbe => "protocol_probe",
             Self::TlsClientHelloBuffered => "tls_client_hello_buffered",
+            Self::HttpRequestBuffered => "http_request_buffered",
             Self::DirectProbeWaiting => "direct_probe_waiting",
             Self::DirectCommitted => "direct_committed",
             Self::FallbackConnecting => "fallback_connecting",
@@ -55,13 +61,14 @@ impl SessionState {
     }
 }
 
-pub const ALL_STATES: [SessionState; 13] = [
+pub const ALL_STATES: [SessionState; 14] = [
     SessionState::Accepted,
     SessionState::ResolveOriginalDestination,
     SessionState::BypassCheck,
     SessionState::DirectConnecting,
     SessionState::ProtocolProbe,
     SessionState::TlsClientHelloBuffered,
+    SessionState::HttpRequestBuffered,
     SessionState::DirectProbeWaiting,
     SessionState::DirectCommitted,
     SessionState::FallbackConnecting,
@@ -89,11 +96,15 @@ pub fn is_legal_transition(from: SessionState, to: SessionState) -> bool {
             | (DirectConnecting, FallbackConnecting)
             | (DirectConnecting, Failed)
             | (ProtocolProbe, TlsClientHelloBuffered)
+            | (ProtocolProbe, HttpRequestBuffered)
             | (ProtocolProbe, DirectCommitted)
             | (ProtocolProbe, Failed)
             | (TlsClientHelloBuffered, DirectProbeWaiting)
             | (TlsClientHelloBuffered, FallbackConnecting)
             | (TlsClientHelloBuffered, Failed)
+            | (HttpRequestBuffered, DirectProbeWaiting)
+            | (HttpRequestBuffered, FallbackConnecting)
+            | (HttpRequestBuffered, Failed)
             | (DirectProbeWaiting, DirectCommitted)
             | (DirectProbeWaiting, FallbackConnecting)
             | (DirectProbeWaiting, Failed)
@@ -134,6 +145,10 @@ pub struct SessionMachine {
     pub client_hello_sent_to_direct: bool,
 
     pub non_client_hello_data_sent_to_direct: bool,
+    pub http_request_buffered: bool,
+    pub http_request_sent_to_direct: bool,
+    pub http_replay_allowed: bool,
+    pub success_domain: Option<String>,
     pub server_bytes_committed: bool,
     pub fallback_used: bool,
     pub fallback_available: bool,
@@ -149,6 +164,10 @@ impl SessionMachine {
             trailing_early_bytes: 0,
             client_hello_sent_to_direct: false,
             non_client_hello_data_sent_to_direct: false,
+            http_request_buffered: false,
+            http_request_sent_to_direct: false,
+            http_replay_allowed: false,
+            success_domain: None,
             server_bytes_committed: false,
             fallback_used: false,
             fallback_available: true,
@@ -194,6 +213,30 @@ impl SessionMachine {
         self.transition(SessionState::DirectProbeWaiting)
     }
 
+    pub fn on_http_request_buffered(
+        &mut self,
+        replay_allowed: bool,
+    ) -> Result<(), IllegalTransition> {
+        self.http_request_buffered = true;
+        self.http_replay_allowed = replay_allowed;
+        self.transition(SessionState::HttpRequestBuffered)
+    }
+
+    pub fn on_http_sent_to_direct(&mut self) -> Result<(), IllegalTransition> {
+        if !self.http_request_buffered || self.http_request_sent_to_direct {
+            return Err(IllegalTransition {
+                from: self.state,
+                to: SessionState::DirectProbeWaiting,
+            });
+        }
+        self.http_request_sent_to_direct = true;
+        self.transition(SessionState::DirectProbeWaiting)
+    }
+
+    pub fn on_http_timeout_committed(&mut self) -> Result<(), IllegalTransition> {
+        self.transition(SessionState::DirectCommitted)
+    }
+
     pub fn on_direct_connect_failed(&mut self) -> Result<FailureKind, IllegalTransition> {
         let kind = FailureKind::Reset;
         self.fallback_used = true;
@@ -218,9 +261,12 @@ impl SessionMachine {
     }
 
     pub fn on_direct_probe_failure(&mut self, failure: ProbeFailure) -> ProbeDecision {
+        let tls_safe = self.client_hello_buffered && self.client_hello_sent_to_direct;
+        let http_safe = self.http_request_buffered
+            && self.http_request_sent_to_direct
+            && self.http_replay_allowed;
         let safe = self.state == SessionState::DirectProbeWaiting
-            && self.client_hello_buffered
-            && self.client_hello_sent_to_direct
+            && (tls_safe || http_safe)
             && !self.non_client_hello_data_sent_to_direct
             && !self.server_bytes_committed
             && !self.fallback_used
@@ -395,6 +441,7 @@ fn record_failure_event(
     state: &SharedState,
     target: SocketAddr,
     domain: Option<&str>,
+    proto: Option<FailureProto>,
     failure: FailureReason,
     source: FailureSource,
     fallback_ok: bool,
@@ -406,6 +453,7 @@ fn record_failure_event(
         timestamp_unix_ms: crate::cache::unix_time_ms(),
         target: target.to_string(),
         domain: domain.map(str::to_string),
+        proto,
         failure,
         source,
         fallback_ok,
@@ -523,7 +571,6 @@ pub async fn handle_session(
     let mut direct = match connect_result {
         Ok(stream) => {
             state.counters.inc_direct_successes(1);
-            cache_success(&state, target);
             stream
         }
         Err(ConnectError::MarkFailed(message)) => {
@@ -596,7 +643,8 @@ pub async fn handle_session(
     let probe_cfg = &state.config.probe;
     let max_ch = probe_cfg.max_client_hello_bytes;
     let max_early = probe_cfg.max_early_data_bytes;
-    let capacity = max_ch.saturating_add(max_early);
+    let max_http = state.config.http.max_header_bytes;
+    let capacity = max_ch.max(max_http).saturating_add(max_early);
     let chunk_bound = max_early.clamp(1, 8192);
     let mut buffer: Vec<u8> = Vec::new();
     let mut direct_buffer = [0_u8; 16_384];
@@ -607,6 +655,11 @@ pub async fn handle_session(
             consumed: usize,
             trailing: Vec<u8>,
             info: ClientHelloInfo,
+        },
+        HttpRequest {
+            header: Vec<u8>,
+            trailing: Vec<u8>,
+            info: HttpRequestInfo,
         },
         NonTls(Vec<u8>),
         Malformed(Vec<u8>),
@@ -620,6 +673,7 @@ pub async fn handle_session(
 
     let hello_deadline =
         tokio::time::Instant::now() + Duration::from_millis(probe_cfg.client_hello_timeout_ms);
+    let mut http_mode = false;
     let probe_outcome = loop {
         let remaining = capacity.saturating_sub(buffer.len());
         if remaining == 0 {
@@ -638,29 +692,51 @@ pub async fn handle_session(
                     }
                     Ok(read) => {
                         buffer.extend_from_slice(&client_buffer[..read]);
-                        match parse_client_hello(&buffer, max_ch) {
-                            ParseOutcome::NeedMore => {
-                                if buffer.len() >= max_ch {
-                                    break ProbeLoopOutcome::BufferOverflow(std::mem::take(&mut buffer));
+                        if !http_mode {
+                            match parse_client_hello(&buffer, max_ch) {
+                                ParseOutcome::NeedMore => {
+                                    if buffer.len() >= max_ch {
+                                        break ProbeLoopOutcome::BufferOverflow(std::mem::take(&mut buffer));
+                                    }
                                 }
-                            }
-                            ParseOutcome::Complete(info) => {
-                                let consumed = info.consumed;
-                                if consumed > buffer.len() {
+                                ParseOutcome::Complete(info) => {
+                                    let consumed = info.consumed;
+                                    if consumed > buffer.len() {
+                                        break ProbeLoopOutcome::Malformed(std::mem::take(&mut buffer));
+                                    }
+                                    let trailing = buffer[consumed..].to_vec();
+                                    if trailing.len() > max_early {
+                                        break ProbeLoopOutcome::BufferOverflow(std::mem::take(&mut buffer));
+                                    }
+                                    buffer.truncate(consumed);
+                                    break ProbeLoopOutcome::TlsComplete { consumed, trailing, info };
+                                }
+                                ParseOutcome::NotTls => {
+                                    http_mode = true;
+                                }
+                                ParseOutcome::Malformed(_) => {
                                     break ProbeLoopOutcome::Malformed(std::mem::take(&mut buffer));
                                 }
-                                let trailing = buffer[consumed..].to_vec();
-                                if trailing.len() > max_early {
-                                    break ProbeLoopOutcome::BufferOverflow(std::mem::take(&mut buffer));
+                            }
+                        }
+                        if http_mode {
+                            match parse_http_request_header(&buffer, max_http) {
+                                HttpHeaderOutcome::NeedMore => {}
+                                HttpHeaderOutcome::Complete(info) => {
+                                    let header_bytes = info.header_bytes;
+                                    if header_bytes > buffer.len() {
+                                        break ProbeLoopOutcome::Malformed(std::mem::take(&mut buffer));
+                                    }
+                                    let trailing = buffer[header_bytes..].to_vec();
+                                    if trailing.len() > max_early {
+                                        break ProbeLoopOutcome::BufferOverflow(std::mem::take(&mut buffer));
+                                    }
+                                    let header = buffer[..header_bytes].to_vec();
+                                    break ProbeLoopOutcome::HttpRequest { header, trailing, info };
                                 }
-                                buffer.truncate(consumed);
-                                break ProbeLoopOutcome::TlsComplete { consumed, trailing, info };
-                            }
-                            ParseOutcome::NotTls => {
-                                break ProbeLoopOutcome::NonTls(std::mem::take(&mut buffer));
-                            }
-                            ParseOutcome::Malformed(_) => {
-                                break ProbeLoopOutcome::Malformed(std::mem::take(&mut buffer));
+                                HttpHeaderOutcome::NotHttp | HttpHeaderOutcome::TooLarge => {
+                                    break ProbeLoopOutcome::NonTls(std::mem::take(&mut buffer));
+                                }
                             }
                         }
                     }
@@ -730,9 +806,282 @@ pub async fn handle_session(
             )
             .await;
         }
+        ProbeLoopOutcome::HttpRequest {
+            header,
+            trailing,
+            info,
+        } => {
+            state.counters.inc_http_requests(1);
+            let host = info.host.clone();
+            let host_redacted = redact_sni(host.as_deref(), state.config.logging.log_targets);
+            let target_text = redact_target(&target.to_string(), state.config.logging.log_targets);
+            if state.config.logging.log_targets {
+                tracing::debug!(target = %target_text, host = %host_redacted, method = info.method.as_str(), "http request header parsed");
+            } else {
+                tracing::debug!(host = %host_redacted, method = info.method.as_str(), "http request header parsed");
+            }
+            let gate = replay_gate(info.method, false, state.config.http.replay_non_idempotent);
+            if machine
+                .on_http_request_buffered(gate == ReplayGate::Replay)
+                .is_err()
+            {
+                machine.close();
+                return;
+            }
+            machine.success_domain = host.clone();
+            if let Some(domain) = host.as_deref() {
+                if let Some(hit) = cache_lookup_domain(&state, domain) {
+                    let reason = hit.cached.reason;
+                    let kind = hit.cached.kind;
+                    state.counters.inc_cache_hits(1);
+                    cache_record_inherited(&state, target, reason, Some(domain), hit.expires_at);
+                    tracing::debug!(failure = kind.as_str(), "failure host cache hit");
+                    drop(direct);
+                    machine.fallback_used = true;
+                    if let Err(error) = machine.transition(SessionState::FallbackConnecting) {
+                        tracing::error!(
+                            from = machine.state.as_str(),
+                            to = error.to.as_str(),
+                            "illegal transition"
+                        );
+                        machine.close();
+                        return;
+                    }
+                    run_fallback_connect(
+                        state.clone(),
+                        machine,
+                        client,
+                        target,
+                        FallbackReplay::new(
+                            header,
+                            trailing,
+                            session_started,
+                            reason,
+                            FailureSource::CacheHit,
+                            Some(domain.to_string()),
+                        )
+                        .with_cache_entry(hit.target)
+                        .with_proto(FailureProto::Http),
+                        _guard,
+                    )
+                    .await;
+                    return;
+                }
+            }
+            let send_timeout = Duration::from_millis(probe_cfg.server_first_byte_timeout_ms);
+            let send_result = tokio::select! {
+                _ = state.wait_shutdown() => {
+                    state.counters.inc_aborted_conns(1);
+                    machine.close();
+                    return;
+                }
+                result = tokio::time::timeout(send_timeout, write_counted(&mut direct, &header, &state.counters, true)) => result,
+            };
+            if !matches!(&send_result, Ok(Ok(()))) {
+                state.counters.inc_probe_rst_or_eof_before_first_byte(1);
+                let (probe_failure, reason) = if send_result.is_err() {
+                    (ProbeFailure::Timeout, FailureReason::ProbeFirstByteTimeout)
+                } else {
+                    (ProbeFailure::Reset, FailureReason::Reset)
+                };
+                let decision = machine.on_direct_probe_failure(probe_failure);
+                match decision {
+                    ProbeDecision::Fallback(_) => {
+                        state.counters.inc_retry_allowed(1);
+                        cache_record(&state, target, reason, host.as_deref());
+                        drop(direct);
+                        machine.fallback_used = true;
+                        run_fallback_connect(
+                            state.clone(),
+                            machine,
+                            client,
+                            target,
+                            FallbackReplay::new(
+                                header,
+                                trailing,
+                                session_started,
+                                reason,
+                                FailureSource::DirectProbeFailed,
+                                host.clone(),
+                            )
+                            .with_proto(FailureProto::Http),
+                            _guard,
+                        )
+                        .await;
+                        return;
+                    }
+                    ProbeDecision::SuppressUnsafe => {
+                        state.counters.inc_retry_suppressed_unsafe_replay(1);
+                        record_failure_event(
+                            &state,
+                            target,
+                            host.as_deref(),
+                            Some(FailureProto::Http),
+                            reason,
+                            FailureSource::DirectProbeFailed,
+                            false,
+                        );
+                        machine.close();
+                        return;
+                    }
+                    ProbeDecision::SuppressNoClientHello => {
+                        state.counters.inc_retry_suppressed_no_client_hello(1);
+                        machine.close();
+                        return;
+                    }
+                }
+            }
+            if machine.on_http_sent_to_direct().is_err() {
+                machine.close();
+                return;
+            }
+            let first_deadline = tokio::time::Instant::now()
+                + Duration::from_millis(probe_cfg.server_first_byte_timeout_ms);
+            enum HttpFirstOutcome {
+                Data(Vec<u8>),
+                Closed { eof: bool },
+                Timeout,
+                Shutdown,
+            }
+            let first_outcome = tokio::select! {
+                _ = state.wait_shutdown() => HttpFirstOutcome::Shutdown,
+                result = direct.read(&mut direct_buffer) => {
+                    match result {
+                        Ok(0) => HttpFirstOutcome::Closed { eof: true },
+                        Ok(read) => HttpFirstOutcome::Data(direct_buffer[..read].to_vec()),
+                        Err(_) => HttpFirstOutcome::Closed { eof: false },
+                    }
+                }
+                _ = tokio::time::sleep_until(first_deadline) => HttpFirstOutcome::Timeout,
+            };
+            match first_outcome {
+                HttpFirstOutcome::Shutdown => {
+                    state.counters.inc_aborted_conns(1);
+                    machine.close();
+                }
+                HttpFirstOutcome::Data(server_data) => {
+                    state.counters.inc_first_byte_committed_direct(1);
+                    state
+                        .counters
+                        .record_ttfb_latency(session_started.elapsed());
+                    cache_success(&state, target);
+                    if let Some(domain) = host.as_deref() {
+                        cache_success_domain(&state, domain);
+                    }
+                    if machine.on_direct_server_byte().is_err() {
+                        machine.close();
+                        return;
+                    }
+                    if write_counted(&mut client, &server_data, &state.counters, false)
+                        .await
+                        .is_err()
+                    {
+                        state.counters.inc_aborted_conns(1);
+                        machine.close();
+                        return;
+                    }
+                    if !trailing.is_empty() {
+                        if write_counted(&mut direct, &trailing, &state.counters, true)
+                            .await
+                            .is_err()
+                        {
+                            state.counters.inc_aborted_conns(1);
+                            machine.close();
+                            return;
+                        }
+                        state.counters.inc_early_data_expanded(1);
+                        state.counters.inc_replay_duplicates_prevented(1);
+                    }
+                    finish_relay(
+                        state.clone(),
+                        &mut machine,
+                        client,
+                        direct,
+                        &_guard,
+                        session_started,
+                    )
+                    .await;
+                }
+                HttpFirstOutcome::Closed { eof } => {
+                    state.counters.inc_probe_rst_or_eof_before_first_byte(1);
+                    let (probe_failure, reason) = if eof {
+                        (ProbeFailure::Eof, FailureReason::Eof)
+                    } else {
+                        (ProbeFailure::Reset, FailureReason::Reset)
+                    };
+                    let decision = machine.on_direct_probe_failure(probe_failure);
+                    drop(direct);
+                    match decision {
+                        ProbeDecision::Fallback(_) => {
+                            state.counters.inc_retry_allowed(1);
+                            cache_record(&state, target, reason, host.as_deref());
+                            machine.fallback_used = true;
+                            run_fallback_connect(
+                                state.clone(),
+                                machine,
+                                client,
+                                target,
+                                FallbackReplay::new(
+                                    header,
+                                    trailing,
+                                    session_started,
+                                    reason,
+                                    FailureSource::DirectProbeFailed,
+                                    host.clone(),
+                                )
+                                .with_proto(FailureProto::Http),
+                                _guard,
+                            )
+                            .await;
+                        }
+                        ProbeDecision::SuppressUnsafe => {
+                            state.counters.inc_retry_suppressed_unsafe_replay(1);
+                            record_failure_event(
+                                &state,
+                                target,
+                                host.as_deref(),
+                                Some(FailureProto::Http),
+                                reason,
+                                FailureSource::DirectProbeFailed,
+                                false,
+                            );
+                            machine.close();
+                        }
+                        ProbeDecision::SuppressNoClientHello => {
+                            state.counters.inc_retry_suppressed_no_client_hello(1);
+                            machine.close();
+                        }
+                    }
+                }
+                HttpFirstOutcome::Timeout => {
+                    state.counters.inc_probe_first_byte_timeouts(1);
+                    if machine.on_http_timeout_committed().is_err() {
+                        machine.close();
+                        return;
+                    }
+                    if !trailing.is_empty()
+                        && write_counted(&mut direct, &trailing, &state.counters, true)
+                            .await
+                            .is_err()
+                    {
+                        state.counters.inc_aborted_conns(1);
+                        machine.close();
+                        return;
+                    }
+                    finish_relay(
+                        state.clone(),
+                        &mut machine,
+                        client,
+                        direct,
+                        &_guard,
+                        session_started,
+                    )
+                    .await;
+                }
+            }
+        }
         ProbeLoopOutcome::NonTls(data) => {
             state.counters.inc_non_tls(1);
-            cache_success(&state, target);
             if machine.on_flush_to_direct_committed().is_err() {
                 machine.close();
                 return;
@@ -1138,6 +1487,7 @@ struct FallbackReplay {
     source: FailureSource,
     domain: Option<String>,
     cache_entry: Option<SocketAddr>,
+    proto: FailureProto,
 }
 
 impl FallbackReplay {
@@ -1157,11 +1507,17 @@ impl FallbackReplay {
             source,
             domain,
             cache_entry: None,
+            proto: FailureProto::Tls,
         }
     }
 
     fn with_cache_entry(mut self, entry: SocketAddr) -> Self {
         self.cache_entry = Some(entry);
+        self
+    }
+
+    fn with_proto(mut self, proto: FailureProto) -> Self {
+        self.proto = proto;
         self
     }
 }
@@ -1205,6 +1561,7 @@ async fn run_fallback_connect(
                 &state,
                 target,
                 replay.domain.as_deref(),
+                Some(replay.proto),
                 replay.failure,
                 replay.source,
                 false,
@@ -1223,6 +1580,7 @@ async fn run_fallback_connect(
         &state,
         target,
         replay.domain.as_deref(),
+        Some(replay.proto),
         replay.failure,
         replay.source,
         true,
@@ -1317,6 +1675,13 @@ async fn finish_relay(
     }
     match result {
         Ok(_) => {
+            if !machine.fallback_used {
+                cache_success(&state, machine.target);
+                let domain = machine.success_domain.clone();
+                if let Some(domain) = domain.as_deref() {
+                    cache_success_domain(&state, domain);
+                }
+            }
             machine.close();
         }
         Err(RelayError::IdleTimeout) => {
@@ -1374,6 +1739,17 @@ level = "info"
         Config::from_toml(text).expect("config valid")
     }
 
+    fn machine_at_protocol_probe() -> SessionMachine {
+        let mut machine = SessionMachine::new("192.0.2.10:18080".parse().unwrap());
+        machine
+            .transition(SessionState::ResolveOriginalDestination)
+            .unwrap();
+        machine.transition(SessionState::BypassCheck).unwrap();
+        machine.transition(SessionState::DirectConnecting).unwrap();
+        machine.transition(SessionState::ProtocolProbe).unwrap();
+        machine
+    }
+
     #[test]
     fn legal_and_illegal_transition_table_is_exact() {
         use SessionState::*;
@@ -1386,11 +1762,15 @@ level = "info"
             (DirectConnecting, FallbackConnecting),
             (DirectConnecting, Failed),
             (ProtocolProbe, TlsClientHelloBuffered),
+            (ProtocolProbe, HttpRequestBuffered),
             (ProtocolProbe, DirectCommitted),
             (ProtocolProbe, Failed),
             (TlsClientHelloBuffered, DirectProbeWaiting),
             (TlsClientHelloBuffered, FallbackConnecting),
             (TlsClientHelloBuffered, Failed),
+            (HttpRequestBuffered, DirectProbeWaiting),
+            (HttpRequestBuffered, FallbackConnecting),
+            (HttpRequestBuffered, Failed),
             (DirectProbeWaiting, DirectCommitted),
             (DirectProbeWaiting, FallbackConnecting),
             (DirectProbeWaiting, Failed),
@@ -1477,6 +1857,66 @@ level = "info"
         let decision = machine.on_direct_probe_failure(ProbeFailure::Reset);
         assert_eq!(decision, ProbeDecision::SuppressUnsafe);
         assert_eq!(machine.state, SessionState::DirectProbeWaiting);
+    }
+
+    #[test]
+    fn http_get_probe_failure_before_first_byte_falls_back_once() {
+        let mut machine = machine_at_protocol_probe();
+        machine.on_http_request_buffered(true).unwrap();
+        assert_eq!(machine.state, SessionState::HttpRequestBuffered);
+        machine.on_http_sent_to_direct().unwrap();
+        assert_eq!(machine.state, SessionState::DirectProbeWaiting);
+        let decision = machine.on_direct_probe_failure(ProbeFailure::Reset);
+        assert_eq!(decision, ProbeDecision::Fallback(FailureKind::Reset));
+        assert_eq!(machine.state, SessionState::FallbackConnecting);
+        assert!(machine.fallback_used);
+        assert_eq!(
+            machine.on_direct_probe_failure(ProbeFailure::Reset),
+            ProbeDecision::SuppressUnsafe
+        );
+    }
+
+    #[test]
+    fn http_post_probe_failure_is_suppressed_without_replay() {
+        let mut machine = machine_at_protocol_probe();
+        machine.on_http_request_buffered(false).unwrap();
+        machine.on_http_sent_to_direct().unwrap();
+        let decision = machine.on_direct_probe_failure(ProbeFailure::Reset);
+        assert_eq!(decision, ProbeDecision::SuppressUnsafe);
+        assert_eq!(machine.state, SessionState::DirectProbeWaiting);
+        assert!(!machine.fallback_used);
+    }
+
+    #[test]
+    fn http_server_byte_commits_direct_and_forbids_fallback() {
+        let mut machine = machine_at_protocol_probe();
+        machine.on_http_request_buffered(true).unwrap();
+        machine.on_http_sent_to_direct().unwrap();
+        machine.on_direct_server_byte().unwrap();
+        assert_eq!(machine.state, SessionState::DirectCommitted);
+        assert!(machine.server_bytes_committed);
+        assert!(machine
+            .transition(SessionState::FallbackConnecting)
+            .is_err());
+        assert_eq!(
+            machine.on_direct_probe_failure(ProbeFailure::Reset),
+            ProbeDecision::SuppressUnsafe
+        );
+    }
+
+    #[test]
+    fn http_timeout_commits_direct_without_fallback() {
+        let mut machine = machine_at_protocol_probe();
+        machine.on_http_request_buffered(true).unwrap();
+        machine.on_http_sent_to_direct().unwrap();
+        machine.on_http_timeout_committed().unwrap();
+        assert_eq!(machine.state, SessionState::DirectCommitted);
+        assert!(!machine.server_bytes_committed);
+        assert!(!machine.fallback_used);
+        assert_eq!(
+            machine.on_direct_probe_failure(ProbeFailure::Timeout),
+            ProbeDecision::SuppressUnsafe
+        );
     }
 
     #[test]

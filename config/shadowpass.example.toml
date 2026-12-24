@@ -50,6 +50,14 @@ max_client_hello_bytes = 16384
 server_first_byte_timeout_ms = 1000
 max_early_data_bytes = 65536
 
+[http]
+# Maximum HTTP/1.x request-header bytes buffered during the DIRECT probe.
+max_header_bytes = 16384
+# Default false: only GET/HEAD/OPTIONS/TRACE are replayed after a DIRECT RST/EOF
+# before any server byte. Setting true also allows POST/PUT/PATCH/DELETE replay
+# and can duplicate non-idempotent requests.
+replay_non_idempotent = false
+
 [cache]
 enabled = true
 max_entries = 1024

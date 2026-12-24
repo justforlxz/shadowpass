@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use shadowpass::cache::FailureSource;
+use shadowpass::cache::{FailureProto, FailureSource};
 use shadowpass::config::Config;
 use shadowpass::control::{handle_request, ControlRequest};
 use shadowpass::mock::{MockOrigin, MockProxy, MockProxyConfig, MockProxyMode, OriginBehavior};
@@ -364,7 +364,7 @@ async fn server_first_byte_then_reset_commits_direct_without_fallback_or_replay(
 
 #[tokio::test]
 async fn non_tls_app_data_then_reset_does_not_fallback_or_replay() {
-    let payload = b"GET / HTTP/1.0\r\n\r\n";
+    let payload = b"SSH-2.0-shadowpass-test\r\n";
     let direct = MockOrigin::start(OriginBehavior::RstAfterFirstByte {
         first_byte: b'Z',
         rst_delay_ms: 250,
@@ -426,6 +426,282 @@ async fn non_tls_connect_failure_falls_back_and_sends_app_data_once() {
     assert_eq!(proxy_stats.bytes_client_to_origin, payload.len() as u64);
     assert_eq!(live.stats().application_data_bytes, payload.len() as u64);
     assert_eq!(state.counters.fallback_successes(), 1);
+}
+
+#[tokio::test]
+async fn http_get_reset_before_first_byte_falls_back_and_replays_header_once() {
+    let direct = MockOrigin::start(OriginBehavior::RstBeforeFirstByte)
+        .await
+        .unwrap();
+    let fallback_origin = MockOrigin::start(OriginBehavior::Echo).await.unwrap();
+    let proxy = MockProxy::start(
+        MockProxyConfig::with_mode(MockProxyMode::Ok).map(direct.addr, fallback_origin.addr),
+    )
+    .await
+    .unwrap();
+    let state = SharedState::new(test_config(proxy.addr));
+    let payload = b"GET /resolve?host=http-case.example.test HTTP/1.1\r\nHost: http-case.example.test\r\n\r\n";
+
+    let (mut client, _handle) = spawn_session(state.clone(), direct.addr).await;
+    client.write_all(payload).await.unwrap();
+    let echoed = read_exact_with_timeout(&mut client, payload.len(), 2000).await;
+    assert_eq!(&echoed, payload);
+    drop(client);
+    wait_for(
+        || state.counters.active_connections() == 0,
+        1500,
+        "active zero",
+    )
+    .await;
+
+    let stats = state.counters.snapshot();
+    assert_eq!(stats.http_requests, 1);
+    assert_eq!(stats.non_tls, 0);
+    assert_eq!(stats.retry_allowed, 1);
+    assert_eq!(stats.fallback_attempts, 1);
+    assert_eq!(stats.fallback_successes, 1);
+    assert_eq!(proxy.stats().connect_requests, 1);
+    assert_eq!(
+        proxy.stats().bytes_client_to_origin,
+        payload.len() as u64,
+        "the buffered header must be replayed exactly once"
+    );
+    assert_eq!(direct.stats().rst_before_first_byte, 1);
+    assert_eq!(direct.stats().application_data_bytes, payload.len() as u64);
+    assert_eq!(
+        fallback_origin.stats().application_data_bytes,
+        payload.len() as u64
+    );
+
+    let response = handle_request(
+        &state,
+        ControlRequest::CacheExport {
+            since_seconds: None,
+        },
+    );
+    assert!(response.ok);
+    let export = response.export.expect("export payload");
+    let host = "http-case.example.test";
+    let failure_row = export
+        .failures
+        .iter()
+        .find(|row| row.domain.as_deref() == Some(host))
+        .expect("http failure row");
+    assert_eq!(failure_row.proto, Some(FailureProto::Http));
+    assert_eq!(failure_row.last_fallback_ok, Some(true));
+    assert!(failure_row.cached);
+    let domain_row = export
+        .domains
+        .iter()
+        .find(|row| row.domain == host)
+        .expect("http domain row");
+    assert_eq!(domain_row.events, 1);
+}
+
+#[tokio::test]
+async fn http_host_cache_key_falls_back_on_host_hit_not_on_other_host() {
+    let direct_a = MockOrigin::start(OriginBehavior::RstBeforeFirstByte)
+        .await
+        .unwrap();
+    let direct_b = MockOrigin::start(OriginBehavior::RstBeforeFirstByte)
+        .await
+        .unwrap();
+    let direct_c = MockOrigin::start(OriginBehavior::RstBeforeFirstByte)
+        .await
+        .unwrap();
+    let fallback_origin = MockOrigin::start(OriginBehavior::Echo).await.unwrap();
+    let proxy = MockProxy::start(
+        MockProxyConfig::with_mode(MockProxyMode::Ok)
+            .map(direct_a.addr, fallback_origin.addr)
+            .map(direct_b.addr, fallback_origin.addr)
+            .map(direct_c.addr, fallback_origin.addr),
+    )
+    .await
+    .unwrap();
+    let state = SharedState::new(test_config(proxy.addr));
+    let payload_a = b"GET /a HTTP/1.1\r\nHost: cache-host-a.example.test\r\n\r\n";
+    let payload_other = b"GET /c HTTP/1.1\r\nHost: cache-host-c.example.test\r\n\r\n";
+
+    let (mut client, _handle) = spawn_session(state.clone(), direct_a.addr).await;
+    client.write_all(payload_a).await.unwrap();
+    let echoed = read_exact_with_timeout(&mut client, payload_a.len(), 2000).await;
+    assert_eq!(&echoed, payload_a);
+    drop(client);
+    wait_for(
+        || state.counters.active_connections() == 0,
+        1500,
+        "active zero",
+    )
+    .await;
+
+    let (mut client, _handle) = spawn_session(state.clone(), direct_b.addr).await;
+    client.write_all(payload_a).await.unwrap();
+    let echoed = read_exact_with_timeout(&mut client, payload_a.len(), 2000).await;
+    assert_eq!(&echoed, payload_a);
+    drop(client);
+    wait_for(
+        || state.counters.active_connections() == 0,
+        1500,
+        "active zero",
+    )
+    .await;
+
+    let after_hit = state.counters.snapshot();
+    assert_eq!(after_hit.http_requests, 2);
+    assert_eq!(after_hit.cache_hits, 1);
+    assert_eq!(after_hit.fallback_successes, 2);
+    assert_eq!(
+        direct_a.stats().application_data_bytes,
+        payload_a.len() as u64
+    );
+    assert_eq!(
+        direct_b.stats().application_data_bytes,
+        0,
+        "a host cache hit must not send the header to another direct target"
+    );
+
+    let (mut client, _handle) = spawn_session(state.clone(), direct_c.addr).await;
+    client.write_all(payload_other).await.unwrap();
+    let echoed = read_exact_with_timeout(&mut client, payload_other.len(), 2000).await;
+    assert_eq!(&echoed, payload_other);
+    drop(client);
+    wait_for(
+        || state.counters.active_connections() == 0,
+        1500,
+        "active zero",
+    )
+    .await;
+
+    let after_other_host = state.counters.snapshot();
+    assert_eq!(after_other_host.http_requests, 3);
+    assert_eq!(after_other_host.cache_hits, 1);
+    assert_eq!(after_other_host.fallback_successes, 3);
+    assert_eq!(
+        direct_c.stats().application_data_bytes,
+        payload_other.len() as u64,
+        "a different Host must probe its own target instead of reusing another host's failure"
+    );
+    let response = handle_request(
+        &state,
+        ControlRequest::CacheExport {
+            since_seconds: None,
+        },
+    );
+    let export = response.export.expect("export payload");
+    let row_a = export
+        .failures
+        .iter()
+        .find(|row| row.domain.as_deref() == Some("cache-host-a.example.test"))
+        .expect("host a row");
+    assert_eq!(row_a.events, 1);
+    assert_eq!(row_a.cache_hits, 1);
+    assert_eq!(row_a.proto, Some(FailureProto::Http));
+    let row_other = export
+        .failures
+        .iter()
+        .find(|row| row.domain.as_deref() == Some("cache-host-c.example.test"))
+        .expect("host c row");
+    assert_eq!(row_other.events, 1);
+    assert_eq!(row_other.cache_hits, 0);
+    assert_eq!(row_other.proto, Some(FailureProto::Http));
+}
+
+#[tokio::test]
+async fn http_post_reset_before_first_byte_suppresses_replay() {
+    let direct = MockOrigin::start(OriginBehavior::RstBeforeFirstByte)
+        .await
+        .unwrap();
+    let fallback_origin = MockOrigin::start(OriginBehavior::Echo).await.unwrap();
+    let proxy = MockProxy::start(
+        MockProxyConfig::with_mode(MockProxyMode::Ok).map(direct.addr, fallback_origin.addr),
+    )
+    .await
+    .unwrap();
+    let state = SharedState::new(test_config(proxy.addr));
+    let payload =
+        b"POST /submit HTTP/1.1\r\nHost: post-case.example.test\r\nContent-Length: 0\r\n\r\n";
+
+    let (mut client, _handle) = spawn_session(state.clone(), direct.addr).await;
+    client.write_all(payload).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(800), client.read_to_end(&mut buf)).await;
+    drop(client);
+    wait_for(
+        || state.counters.active_connections() == 0,
+        1500,
+        "active zero",
+    )
+    .await;
+
+    let stats = state.counters.snapshot();
+    assert_eq!(stats.http_requests, 1);
+    assert_eq!(stats.retry_suppressed_unsafe_replay, 1);
+    assert_eq!(stats.retry_allowed, 0);
+    assert_eq!(stats.fallback_attempts, 0);
+    assert_eq!(proxy.stats().connect_requests, 0);
+    assert_eq!(direct.stats().rst_before_first_byte, 1);
+    assert_eq!(direct.stats().application_data_bytes, payload.len() as u64);
+    assert_eq!(fallback_origin.stats().application_data_bytes, 0);
+
+    let response = handle_request(
+        &state,
+        ControlRequest::CacheExport {
+            since_seconds: None,
+        },
+    );
+    assert!(response.ok);
+    let export = response.export.expect("export payload");
+    let host = "post-case.example.test";
+    let failure_row = export
+        .failures
+        .iter()
+        .find(|row| row.domain.as_deref() == Some(host))
+        .expect("suppressed http failure row");
+    assert_eq!(failure_row.proto, Some(FailureProto::Http));
+    assert_eq!(failure_row.last_fallback_ok, Some(false));
+    assert!(!failure_row.cached, "suppressed replay must not be cached");
+    assert_eq!(export.active_entries, 0);
+}
+
+#[tokio::test]
+async fn http_after_first_server_byte_does_not_fallback_or_replay() {
+    let direct = MockOrigin::start(OriginBehavior::RstAfterFirstByte {
+        first_byte: b'Z',
+        rst_delay_ms: 100,
+    })
+    .await
+    .unwrap();
+    let fallback_origin = MockOrigin::start(OriginBehavior::Echo).await.unwrap();
+    let proxy = MockProxy::start(
+        MockProxyConfig::with_mode(MockProxyMode::Ok).map(direct.addr, fallback_origin.addr),
+    )
+    .await
+    .unwrap();
+    let state = SharedState::new(test_config(proxy.addr));
+    let payload = b"GET /early HTTP/1.1\r\nHost: first-byte.example.test\r\n\r\n";
+
+    let (mut client, _handle) = spawn_session(state.clone(), direct.addr).await;
+    client.write_all(payload).await.unwrap();
+    let first = read_exact_with_timeout(&mut client, 1, 2000).await;
+    assert_eq!(first, b"Z");
+    drop(client);
+    wait_for(
+        || state.counters.active_connections() == 0,
+        1500,
+        "active zero",
+    )
+    .await;
+
+    let stats = state.counters.snapshot();
+    assert_eq!(stats.http_requests, 1);
+    assert_eq!(stats.fallback_attempts, 0);
+    assert_eq!(stats.first_byte_committed_direct, 1);
+    assert_eq!(proxy.stats().connect_requests, 0);
+    assert_eq!(
+        direct.stats().application_data_bytes,
+        payload.len() as u64,
+        "the request header is sent to direct before any server byte"
+    );
 }
 
 #[tokio::test]

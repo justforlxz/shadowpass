@@ -34,6 +34,7 @@ pub enum OriginBehavior {
     EchoDelayFirstByte { delay_ms: u64 },
     RstBeforeClientHello,
     RstAfterClientHello,
+    RstBeforeFirstByte,
     RstAfterFirstByte { first_byte: u8, rst_delay_ms: u64 },
     TlsHttp { delay_first_response_ms: u64 },
     Refuse,
@@ -46,6 +47,7 @@ impl OriginBehavior {
             OriginBehavior::EchoDelayFirstByte { .. } => "echo-delay-first-byte",
             OriginBehavior::RstBeforeClientHello => "rst-before-client-hello",
             OriginBehavior::RstAfterClientHello => "rst-after-client-hello",
+            OriginBehavior::RstBeforeFirstByte => "rst-before-first-byte",
             OriginBehavior::RstAfterFirstByte { .. } => "rst-after-first-byte",
             OriginBehavior::TlsHttp { .. } => "tls-http",
             OriginBehavior::Refuse => "refuse",
@@ -70,6 +72,7 @@ pub struct OriginStats {
     pub accepted_connections: u64,
     pub rst_before_client_hello: u64,
     pub rst_after_client_hello: u64,
+    pub rst_before_first_byte: u64,
     pub rst_after_first_byte: u64,
     pub client_hello_connections: u64,
     pub client_hello_chunks: u64,
@@ -137,6 +140,10 @@ fn pick_rst_after_hello(stats: &mut OriginStats) -> &mut u64 {
 
 fn pick_rst_after_first(stats: &mut OriginStats) -> &mut u64 {
     &mut stats.rst_after_first_byte
+}
+
+fn pick_rst_before_first(stats: &mut OriginStats) -> &mut u64 {
+    &mut stats.rst_before_first_byte
 }
 
 struct PrefixedStream {
@@ -350,6 +357,16 @@ async fn handle_origin_connection(
                 }
             }
             drop(stream);
+        }
+        OriginBehavior::RstBeforeFirstByte => {
+            let mut chunk = [0_u8; 4096];
+            if let Ok(n) = stream.read(&mut chunk).await {
+                if n > 0 {
+                    record_application(&stats, index, n as u64);
+                    record_rst(&stats, pick_rst_before_first);
+                    set_rst(&stream);
+                }
+            }
         }
         OriginBehavior::RstAfterFirstByte {
             first_byte,

@@ -325,6 +325,9 @@ start_mock_origin tls_http "198.51.100.20:18444" tls-http
 start_mock_origin direct_firstbyte "198.51.100.10:18082" rst-after-first --first-byte 90 --rst-delay-ms 150
 start_mock_origin direct_nontls_rst "198.51.100.10:18083" rst-after-first --first-byte 90 --rst-delay-ms 100
 start_mock_origin echo_half "198.51.100.10:18088" echo
+start_mock_origin http_rst_before_first_get "198.51.100.30:18095" rst-before-first-byte
+start_mock_origin http_rst_before_first_post "198.51.100.10:18096" rst-before-first-byte
+start_mock_origin http_rst_negative "198.51.100.30:18097" rst-before-first-byte
 
 # Root-netns origins used to prove loopback/private default exclusions.
 start_root_http_origin http_loopback "127.0.0.1:18080" LOOPBACK_OK
@@ -345,6 +348,9 @@ PROXY_CMD=("$SP_MOCK" proxy --listen 127.0.0.1:17891 --mode ok \
     --map 198.51.100.10:18449=198.51.100.20:18444 \
     --map 198.51.100.10:18451=198.51.100.20:18444 \
     --map 198.51.100.30:18452=198.51.100.20:18444 \
+    --map 198.51.100.30:18095=198.51.100.20:18081 \
+    --map 198.51.100.10:18096=198.51.100.20:18081 \
+    --map 198.51.100.30:18097=198.51.100.20:18081 \
     "--map" "[2001:db8:1::30]:18080=[2001:db8:1::20]:18081")
 if [[ "${SP_E2E_UID_MAP:-0}" == "1" && "${SP_E2E_NEGATIVE_PROXY_EXCLUDE:-0}" != "1" ]]; then
     # Production model: the external upstream (e.g. Mihomo) runs under its own
@@ -382,7 +388,7 @@ table = "shadowpass"
 chain = "output"
 priority = "auto"
 capture_protocols = ["tcp"]
-capture_ports = [18080, 18082, 18083, 18084, 18085, 18086, 18087, 18088, 18089, 18091, 18443, 18445, 18446, 18447, 18448, 18449, 18451, 18452]
+capture_ports = [18080, 18082, 18083, 18084, 18085, 18086, 18087, 18088, 18089, 18091, 18095, 18096, 18443, 18445, 18446, 18447, 18448, 18449, 18451, 18452]
 capture_cidrs = ["198.51.100.0/24", "2001:db8:1::/64", "127.0.0.0/8", "10.0.0.0/8"]
 exclude_uids = [1000]
 exclude_cidrs = ["198.51.100.99/32", "203.0.113.0/24"]
@@ -394,6 +400,10 @@ client_hello_timeout_ms = 400
 max_client_hello_bytes = 16384
 server_first_byte_timeout_ms = 500
 max_early_data_bytes = 4096
+
+[http]
+max_header_bytes = 16384
+replay_non_idempotent = false
 
 [cache]
 enabled = true
@@ -454,6 +464,56 @@ log_targets = false
 
 [control]
 socket_path = "$WORK/control2/control2.sock"
+EOF
+
+cat >"$WORK/config3.toml" <<EOF
+[listener]
+address = "127.0.0.1:17896"
+max_connections = 256
+
+[upstream]
+kind = "http-connect"
+address = "127.0.0.1:17891"
+connect_timeout_ms = 500
+response_timeout_ms = 1500
+max_response_bytes = 4096
+
+[firewall]
+enabled = true
+table = "shadowpass_drift"
+chain = "output"
+priority = "auto"
+capture_protocols = ["tcp"]
+capture_ports = [18097]
+capture_cidrs = ["198.51.100.30/32"]
+exclude_uids = []
+exclude_cidrs = []
+exclude_ports = []
+
+[probe]
+connect_timeout_ms = 500
+client_hello_timeout_ms = 400
+max_client_hello_bytes = 16384
+server_first_byte_timeout_ms = 500
+max_early_data_bytes = 4096
+
+[http]
+max_header_bytes = 16384
+replay_non_idempotent = true
+
+[cache]
+enabled = true
+max_entries = 64
+reset_ttl_seconds = 1
+timeout_ttl_seconds = 1
+persist_path = "$WORK/failures3.jsonl"
+
+[logging]
+level = "info"
+log_targets = false
+
+[control]
+socket_path = "$WORK/control3/control3.sock"
 EOF
 
 "$SP_BIN" --config "$CFG" check-config >"$WORK/check_config.json" 2>"$WORK/check_config.err" \
@@ -1411,6 +1471,118 @@ case17() {
     record_case "17 fallback-proxy-outbound-not-recaptured"
 }
 
+# --- case 19: plaintext HTTP first-packet fallback and replay safety gate ---
+case19() {
+    CASE_FAILED=0
+    local host="http-case19.example.test"
+    local post_host="post-case19.example.test"
+    local get_target="198.51.100.30:18095"
+    local post_target="198.51.100.10:18096"
+    local body rc=0 export_json
+    local hr0 ra0 fa0 fs0 pc0 req0 fb_bytes0 rst0 app0
+
+    hr0=$(main_stat http_requests)
+    ra0=$(main_stat retry_allowed)
+    fa0=$(main_stat fallback_attempts)
+    fs0=$(main_stat fallback_successes)
+    pc0=$(proxy_count "$PROXY_MAIN" "$get_target")
+    req0=$(origin_field "$WORK/http_fallback.json" requests)
+    fb_bytes0=$(origin_field "$WORK/http_fallback.json" request_bytes)
+    rst0=$(o_field http_rst_before_first_get rst_before_first_byte)
+    app0=$(o_field http_rst_before_first_get application_data_bytes)
+
+    body=$(curl -sS --max-time 3 -H "Host: $host" "http://$get_target/resolve?host=$host" 2>&1) || rc=$?
+    sleep_short
+    eq "case19 get body" "$body" "FALLBACK_OK"
+    numeq "case19 http_requests_delta" "$(( $(main_stat http_requests) - hr0 ))" 1
+    numeq "case19 retry_allowed_delta" "$(( $(main_stat retry_allowed) - ra0 ))" 1
+    numeq "case19 fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - fa0 ))" 1
+    numeq "case19 fallback_successes_delta" "$(( $(main_stat fallback_successes) - fs0 ))" 1
+    numeq "case19 direct_rst_delta" "$(( $(o_field http_rst_before_first_get rst_before_first_byte) - rst0 ))" 1
+    numge "case19 direct_app_bytes_delta" "$(( $(o_field http_rst_before_first_get application_data_bytes) - app0 ))" 1
+    numeq "case19 proxy_target_delta" "$(( $(proxy_count "$PROXY_MAIN" "$get_target") - pc0 ))" 1
+    numge "case19 proxy_c2o_bytes" "$(proxy_c2o "$PROXY_MAIN" "$get_target")" 1
+    numeq "case19 fallback_origin_requests_delta" "$(( $(origin_field "$WORK/http_fallback.json" requests) - req0 ))" 1
+    if ! jq -e --arg p "/resolve?host=$host" '.paths | index($p) != null' "$WORK/http_fallback.json" >/dev/null; then
+        case_fail "case19 fallback origin did not record GET path: $(cat "$WORK/http_fallback.json")"
+    fi
+
+    export_json=$("$SP_BIN" --config "$CFG" cache export 2>&1) || case_fail "case19 cache export failed: $export_json"
+    if ! jq -e --arg d "$host" '.export.failures[] | select(.domain==$d and .proto=="http" and .last_fallback_ok==true and .cached==true)' <<<"$export_json" >/dev/null; then
+        case_fail "case19 export missing http get failure row: $export_json"
+    fi
+    if ! jq -e --arg d "$host" '.export.domains[] | select(.domain==$d and .events>=1)' <<<"$export_json" >/dev/null; then
+        case_fail "case19 export missing http get domain row: $export_json"
+    fi
+    echo "export sample: $(jq -c --arg d "$host" '{failure:([.export.failures[]|select(.domain==$d)]|first),domain:([.export.domains[]|select(.domain==$d)]|first)}' <<<"$export_json")"
+
+    local p_hr0 p_fa0 p_fs0 p_pc0 p_sup0 p_rst0 p_app0 rcp=0
+    p_hr0=$(main_stat http_requests)
+    p_fa0=$(main_stat fallback_attempts)
+    p_fs0=$(main_stat fallback_successes)
+    p_pc0=$(proxy_count "$PROXY_MAIN" "$post_target")
+    p_sup0=$(main_stat retry_suppressed_unsafe_replay)
+    p_rst0=$(o_field http_rst_before_first_post rst_before_first_byte)
+    p_app0=$(o_field http_rst_before_first_post application_data_bytes)
+    curl -sS --max-time 2 -X POST -H "Host: $post_host" --data-binary "post-body" \
+        "http://$post_target/submit" -o "$WORK/case19post.out" 2>"$WORK/case19post.err" || rcp=$?
+    sleep_short
+    if [[ "$rcp" == "0" ]]; then
+        case_fail "case19 post unexpectedly succeeded"
+    fi
+    numeq "case19 post http_requests_delta" "$(( $(main_stat http_requests) - p_hr0 ))" 1
+    numeq "case19 post suppressed_delta" "$(( $(main_stat retry_suppressed_unsafe_replay) - p_sup0 ))" 1
+    numeq "case19 post fallback_attempts_delta" "$(( $(main_stat fallback_attempts) - p_fa0 ))" 0
+    numeq "case19 post fallback_successes_delta" "$(( $(main_stat fallback_successes) - p_fs0 ))" 0
+    numeq "case19 post proxy_target_delta" "$(( $(proxy_count "$PROXY_MAIN" "$post_target") - p_pc0 ))" 0
+    numeq "case19 post direct_rst_delta" "$(( $(o_field http_rst_before_first_post rst_before_first_byte) - p_rst0 ))" 1
+    numge "case19 post direct_app_bytes_delta" "$(( $(o_field http_rst_before_first_post application_data_bytes) - p_app0 ))" 1
+
+    export_json=$("$SP_BIN" --config "$CFG" cache export 2>&1) || case_fail "case19 post cache export failed: $export_json"
+    if ! jq -e --arg d "$post_host" '.export.failures[] | select(.domain==$d and .proto=="http" and .last_fallback_ok==false and .cached==false)' <<<"$export_json" >/dev/null; then
+        case_fail "case19 post failure row missing or cached: $export_json"
+    fi
+    record_case "19 http-first-packet-fallback-safe-replay"
+}
+
+negative_http_replay_check() {
+    local target="198.51.100.30:18097"
+    local host="negative-post.example.test"
+    local body rc=0 fa0 sup0 pc0 rst0 fa1 sup1 pc1 rst1
+    "$SP_BIN" --config "$WORK/config3.toml" run >"$WORK/daemon_neg_http.log" 2>&1 &
+    local neg_daemon=$!
+    PIDS+=($neg_daemon)
+    if ! wait_daemon "$WORK/config3.toml" "$WORK/status_neg_http.json"; then
+        echo "NEGATIVE-PROOF FAIL: negative daemon did not start: $(tail -5 "$WORK/daemon_neg_http.log")"
+        return 1
+    fi
+    sleep 0.2
+    fa0=$("$SP_BIN" --config "$WORK/config3.toml" stats 2>/dev/null | jq -r '.stats.fallback_attempts // 0')
+    sup0=$("$SP_BIN" --config "$WORK/config3.toml" stats 2>/dev/null | jq -r '.stats.retry_suppressed_unsafe_replay // 0')
+    pc0=$(proxy_count "$PROXY_MAIN" "$target")
+    rst0=$(o_field http_rst_negative rst_before_first_byte)
+    body=$(curl -sS --max-time 3 -X POST -H "Host: $host" --data-binary "post-body" "http://$target/submit" 2>&1) || rc=$?
+    sleep 0.3
+    fa1=$("$SP_BIN" --config "$WORK/config3.toml" stats 2>/dev/null | jq -r '.stats.fallback_attempts // 0')
+    sup1=$("$SP_BIN" --config "$WORK/config3.toml" stats 2>/dev/null | jq -r '.stats.retry_suppressed_unsafe_replay // 0')
+    pc1=$(proxy_count "$PROXY_MAIN" "$target")
+    rst1=$(o_field http_rst_negative rst_before_first_byte)
+    echo "NEGATIVE-PROOF: replay_non_idempotent=true post fallback_delta=$((fa1 - fa0)) suppressed_delta=$((sup1 - sup0)) proxy_delta=$((pc1 - pc0)) rst_delta=$((rst1 - rst0)) curl_rc=$rc body=$body"
+    if (( fa1 - fa0 >= 1 )) && (( sup1 - sup0 == 0 )) && (( pc1 - pc0 >= 1 )); then
+        echo "NEGATIVE-PROOF PASS: with replay_non_idempotent=true the POST falls back, so case19 suppressed_delta=1 assertion would fail"
+        return 0
+    fi
+    echo "NEGATIVE-PROOF FAIL: expected POST fallback when replay_non_idempotent=true"
+    return 1
+}
+
+if [[ "${SP_E2E_NEGATIVE_HTTP_REPLAY:-0}" == "1" ]]; then
+    if ! negative_http_replay_check; then
+        exit 1
+    fi
+    exit 0
+fi
+
 # Bounded negative validation: proxy deliberately runs as uid 0 so its outbound
 # connection to the captured target is re-captured by the listener exactly once
 # (no recursive storm because the nested direct connect succeeds).
@@ -1453,6 +1625,7 @@ case13
 case14
 case15
 case18
+case19
 if [[ "${SP_E2E_UID_MAP:-0}" == "1" ]]; then
     case16
     case17
