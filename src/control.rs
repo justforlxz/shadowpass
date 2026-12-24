@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
-use crate::cache::CacheSnapshot;
+use crate::cache::{CacheSnapshot, FailureExport};
 use crate::observability::StatsSnapshot;
 use crate::runtime::SharedState;
 
@@ -21,6 +21,10 @@ pub enum ControlRequest {
     Stats,
     CacheList,
     CacheFlush,
+    CacheExport {
+        #[serde(default)]
+        since_seconds: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,6 +55,8 @@ pub struct ControlResponse {
     pub cache: Option<CacheSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flushed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<FailureExport>,
 }
 
 impl ControlResponse {
@@ -62,6 +68,7 @@ impl ControlResponse {
             stats: None,
             cache: None,
             flushed: None,
+            export: None,
         }
     }
 
@@ -73,6 +80,7 @@ impl ControlResponse {
             stats: None,
             cache: None,
             flushed: None,
+            export: None,
         }
     }
 }
@@ -126,6 +134,7 @@ pub fn handle_request(state: &SharedState, request: ControlRequest) -> ControlRe
             let snapshot = match state.cache.lock() {
                 Ok(mut guard) => {
                     guard.clear();
+                    guard.clear_history();
                     guard.snapshot(now)
                 }
                 Err(_) => return ControlResponse::error("failure cache lock poisoned"),
@@ -133,6 +142,17 @@ pub fn handle_request(state: &SharedState, request: ControlRequest) -> ControlRe
             let mut response = ControlResponse::empty_ok();
             response.cache = Some(snapshot);
             response.flushed = Some(true);
+            response
+        }
+        ControlRequest::CacheExport { since_seconds } => {
+            let now = Instant::now();
+            let now_unix_ms = crate::cache::unix_time_ms();
+            let export = match state.cache.lock() {
+                Ok(mut guard) => guard.export(now, now_unix_ms, since_seconds),
+                Err(_) => return ControlResponse::error("failure cache lock poisoned"),
+            };
+            let mut response = ControlResponse::empty_ok();
+            response.export = Some(export);
             response
         }
     }

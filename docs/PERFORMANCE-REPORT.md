@@ -288,3 +288,31 @@ only measured and reported the current implementation.
   benchmark group ran three repeated measurements (`--repeats 3`) in
   sequence, and the median across the 3 repeats is reported (latency
   percentiles are computed over 90 samples per group).
+
+## 10. Phase 3 impact (domain failure records, persistence, export)
+
+Phase 3 adds work only around failure bookkeeping, not in the steady-state relay
+path:
+
+- Successful DIRECT sessions gain one extra hash lookup after the ClientHello is
+  parsed (`FailureCache::lookup_domain`, keyed by the lower-cased SNI) and one
+  target-keyed `success()` call that was already there. The lookup is a
+  `HashMap` probe under the existing cache mutex; no allocation beyond an
+  optional `String` clone of the parsed SNI, and the mutex is not held across
+  await points.
+- Failure paths append one `FailureEvent` line to the bounded JSONL history and
+  record one cache entry; both happen only when a probe fails, never on the
+  success path. Persistence is a single `write` + `flush` on an `O_APPEND` file
+  opened once per append, and compaction runs only when the parsed line count
+  exceeds twice `history_max_entries`.
+- A domain cache hit skips the DIRECT ClientHello send, so it is cheaper than the
+  stage-1 target cache hit (one fewer upstream write) and strictly cheaper than a
+  probe.
+- `cache export` is a control-socket request handled outside the forwarding
+  path.
+
+No re-benchmark was run for phase 3: the added work is a hash probe plus an
+optional string clone on TLS sessions, and a file append only on failures. The
+stage-1 numbers in §2–§7 remain the reference for the forwarding path; a
+measurable regression on the direct path is not expected, but it is also not
+re-measured here and is therefore not claimed as verified.

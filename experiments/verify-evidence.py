@@ -135,6 +135,21 @@ REQUIRED = {
         r"FAIL direct-accepted-delta: expected 1, got 0",
         r"PODMAN_E2E FAIL",
     ],
+    "e2e-phase3.log": [
+        r"PASS 18 domain-cache-export-persist",
+        r"PASS 5 client-hello-fragmentation",
+        r"PASS 10 cache-ttl-reprobe",
+        r"PASS cleanup-sigterm-removes-table",
+        r"E2E SUMMARY: PASS=20 FAIL=0 SKIP_OPTIONAL=2",
+    ],
+    "gates-phase3.log": [
+        r"== cargo fmt --all -- --check ==",
+        r"== RUSTC_WRAPPER=\$HOME/\.local/bin/sccache cargo clippy --workspace --all-targets --all-features -- -D warnings ==",
+        r"test result: ok\. 117 passed; 0 failed",
+        r"test result: ok\. 16 passed; 0 failed",
+        r"test result: ok\. 4 passed; 0 failed",
+        r"SKIP: cargo-machete is not installed",
+    ],
 }
 
 # Evidence must not carry concrete private addresses or user paths. The

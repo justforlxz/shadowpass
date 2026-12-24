@@ -55,6 +55,13 @@ enabled = true
 max_entries = 1024
 reset_ttl_seconds = 300
 timeout_ttl_seconds = 60
+# Failure history (JSONL, one event per line, written 0600, reloaded at
+# startup and bounded by history_max_entries). The systemd unit grants
+# StateDirectory=shadowpass for /var/lib/shadowpass; set "" to keep the
+# history in memory only. An unwritable path logs one warning and keeps
+# forwarding and in-memory history working (export reports persist_degraded).
+persist_path = "/var/lib/shadowpass/failures.jsonl"
+history_max_entries = 1024
 
 [logging]
 level = "info"

@@ -1,14 +1,14 @@
-# podman isolated smoke test negative evidence (2026-12-24)
+# podman isolated smoke test negative evidence (phase 3, 2026-12-24)
 # Method: copy the repository outside the working tree, change the inner container
 # config from capture_ports = [18080] to capture_ports = [18081], and run the same
 # script with the crun 1.21 runtime override. The temporary copy is not committed.
 # Expected: script exits 1 and the direct/fallback/uncaptured assertions fail.
 
-== command: (in temporary copy with capture_ports = [18081]) SP_PODMAN_IMAGE=shadowpass:podman-neg SP_PODMAN_RUNTIME="$HOME/.cache/crun-1.21" bash scripts/podman-e2e.sh ==
+== command: (in temporary copy with capture_ports = [18081]) SP_PODMAN_IMAGE=shadowpass:podman-neg3 SP_PODMAN_RUNTIME="$HOME/.cache/crun-1.21" bash scripts/podman-e2e.sh ==
 podman version: podman version 5.2.5
 podman runtime override: crun-1.21
 host nft ruleset snapshot: unavailable (read requires CAP_NET_ADMIN)
-host snapshot before: 735144259babc55b395a085497a360a4b0353b2f4b8c5193b070b13557bfdd2e
+host snapshot before: 1ab18ba5f1430e16c139168202866ddd8a9273ed9ee44e40dd16111605a0be51
 PASS image-build
 PASS runtime-probe
 PASS daemon-ready
@@ -48,4 +48,3 @@ FAIL container-scenario: rc=1 container_pass=18 container_fail=14
 host nft ruleset snapshot: unavailable (read requires CAP_NET_ADMIN)
 PASS host-state-unchanged
 PODMAN_E2E FAIL pass=3 fail=1
-exit=1

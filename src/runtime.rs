@@ -21,11 +21,19 @@ pub struct SharedState {
 
 impl SharedState {
     pub fn new(config: Config) -> Arc<Self> {
-        let cache = FailureCache::new(
+        let mut cache = FailureCache::new(
             config.cache.max_entries.max(1),
             std::time::Duration::from_secs(config.cache.reset_ttl_seconds),
             std::time::Duration::from_secs(config.cache.timeout_ttl_seconds),
         );
+        if config.cache.enabled {
+            let persist_path = if config.cache.persist_path.as_os_str().is_empty() {
+                None
+            } else {
+                Some(config.cache.persist_path.as_path())
+            };
+            cache.configure_history(config.cache.history_max_entries, persist_path);
+        }
         let max_connections = config.listener.max_connections.max(1);
         let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {

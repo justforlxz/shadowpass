@@ -10,6 +10,10 @@ User=shadowpass
 Group=shadowpass
 RuntimeDirectory=shadowpass
 RuntimeDirectoryMode=0750
+# Writable state dir for the bounded failure history
+# (cache.persist_path, default /var/lib/shadowpass/failures.jsonl).
+StateDirectory=shadowpass
+StateDirectoryMode=0700
 ExecStartPre=/usr/bin/shadowpass --config /etc/shadowpass/config.toml check-config
 ExecStart=/usr/bin/shadowpass --config /etc/shadowpass/config.toml run
 # Best-effort stale table cleanup if the daemon was killed before its own
@@ -33,7 +37,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-ReadWritePaths=/run/shadowpass
+ReadWritePaths=/run/shadowpass /var/lib/shadowpass
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 LockPersonality=yes
 MemoryDenyWriteExecute=yes

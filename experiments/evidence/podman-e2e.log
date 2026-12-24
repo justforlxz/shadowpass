@@ -1,32 +1,29 @@
-# podman isolated smoke test evidence (2026-12-24)
-# Host: rootless podman 5.2.5; host default OCI runtime (crun 1.14.4) cannot create
-# containers on this host (relative mount/statfs bug). The plain invocation below
-# therefore skips the container scenario (exit 77) after building the image.
-# The passing run uses a static crun 1.21 (x86-64/amd64) from
-# https://github.com/containers/crun/releases/download/1.21/crun-1.21-linux-amd64
+# podman isolated smoke test evidence (phase 3, 2026-12-24)
+# Host: rootless podman 5.2.5; the host default OCI runtime (crun 1.14.4) cannot
+# create containers on this host (relative mount/statfs bug). The plain
+# invocation below therefore skips the container scenario (exit 77) after
+# building the image. The passing run uses a static crun 1.21 (x86-64/amd64)
+# from https://github.com/containers/crun/releases/download/1.21/crun-1.21-linux-amd64
 # sha256 322c6c94b33a749ccd9f6f5ad48b0dd976eef559bbcfe15afd507a289dcdbe91
 # (crun version 1.21, commit 10269840aa07fb7e6b7e1acff6198692d8ff5c88), selected
 # explicitly via SP_PODMAN_RUNTIME; see deploy/podman.md for download/verify steps.
 # Container image: e2e target of deploy/Containerfile, runtime-base Debian trixie
-# (nftables 1.1.3, includes table comment in nft -j list ruleset); base images
-# pinned by digest.
+# (nftables 1.1.3); base images pinned by digest.
 # Isolation: rootless podman, container --network=none --cap-add=NET_ADMIN.
-# Host network state is only snapshotted read-only before/after (ip rule/route/link/addr;
-# nft list ruleset is unavailable without host CAP_NET_ADMIN and recorded as such).
 
 == command 1 (plain invocation; image build verified, container run SKIPs on this host): bash scripts/podman-e2e.sh ==
 podman version: podman version 5.2.5
 host nft ruleset snapshot: unavailable (read requires CAP_NET_ADMIN)
-host snapshot before: 735144259babc55b395a085497a360a4b0353b2f4b8c5193b070b13557bfdd2e
-PASS image-build
+host snapshot before: 1ab18ba5f1430e16c139168202866ddd8a9273ed9ee44e40dd16111605a0be51
+note: default podman build failed (OCI isolation); retrying with --isolation=chroot
+PASS image-build-chroot
 SKIP: podman cannot create a container in this environment (probe_exit=127); if the host OCI runtime is broken, set SP_PODMAN_RUNTIME to a working crun
-exit=77
 
 == command 2 (runtime override; full build + isolated container run): SP_PODMAN_RUNTIME="$HOME/.cache/crun-1.21" bash scripts/podman-e2e.sh ==
 podman version: podman version 5.2.5
 podman runtime override: crun-1.21
 host nft ruleset snapshot: unavailable (read requires CAP_NET_ADMIN)
-host snapshot before: 735144259babc55b395a085497a360a4b0353b2f4b8c5193b070b13557bfdd2e
+host snapshot before: 1ab18ba5f1430e16c139168202866ddd8a9273ed9ee44e40dd16111605a0be51
 PASS image-build
 PASS runtime-probe
 PASS daemon-ready
@@ -66,12 +63,3 @@ PASS container-scenario
 host nft ruleset snapshot: unavailable (read requires CAP_NET_ADMIN)
 PASS host-state-unchanged
 PODMAN_E2E OK host_checks=4 container_pass=32 container_fail=0
-exit=0
-
-# Production image target sanity check (not part of scripts/podman-e2e.sh):
-# command: podman --runtime "$HOME/.cache/crun-1.21" build -f deploy/Containerfile -t shadowpass:local .
-# command: podman --runtime "$HOME/.cache/crun-1.21" run --rm --network=none shadowpass:local check-config
-# output: JSON config summary, listener 127.0.0.1:17890, listener_v6 [::1]:17890,
-# upstream 127.0.0.1:17891, firewall_enabled true, table shadowpass, chain output,
-# priority auto, mark 21328, capture_ports [18080,18444], control_socket /run/shadowpass/control.sock; exit=0.
-# Note: host transparent capture (rootful --network=host) was NOT run by design.
