@@ -120,6 +120,21 @@ REQUIRED = {
         r"RESULT mode=v4-roundtrip .*ok=1",
         r"meta skuid 1000 counter packets [1-9]",
     ],
+    "podman-e2e.log": [
+        r"podman version: podman version 5\.2\.5",
+        r"PASS image-build",
+        r"SKIP: podman cannot create a container .*probe_exit=127",
+        r"podman runtime override: crun-1\.21",
+        r"PASS host-state-unchanged",
+        r"SUMMARY pass=32 fail=0",
+        r"PODMAN_E2E OK host_checks=4 container_pass=32 container_fail=0",
+    ],
+    "podman-e2e-negative.log": [
+        r"capture_ports = \[18081\]",
+        r"SUMMARY pass=18 fail=14",
+        r"FAIL direct-accepted-delta: expected 1, got 0",
+        r"PODMAN_E2E FAIL",
+    ],
 }
 
 # Evidence must not carry concrete private addresses or user paths. The
@@ -160,6 +175,7 @@ EXPECTED_ERROR_LINES = (
 EXPECTED_RC1_LINES = (
     r"^(?:nat_output_tproxy_rc|filter_output_tproxy_rc|v2bad_rc|delete_missing_rc)=1$",
     r"^priority=-(?:201|200) rc=1 ",
+    r"^FAIL container-scenario: rc=1 container_pass=18 container_fail=14$",
     r"^expected failure: conntrack entry expired after 4s, probe_rc=1$",
 )
 # Bare `rc=1` is allowed only in the host-facts commands that fail without root
@@ -386,6 +402,16 @@ def self_test(source: Path = DEFAULT_EVIDENCE) -> int:
 
         # A benign-looking log that still carries an unexpected tool Error must fail.
         shutil.copy2(source / "v6only.log", redirected / "v6only.log")
+
+        # The podman evidence logs are required too, not only privacy-scanned.
+        (redirected / "podman-e2e.log").unlink(missing_ok=True)
+        missing_podman = gate(["--evidence", str(redirected)], env)
+        if (
+            missing_podman.returncode == 0
+            or "podman-e2e.log: missing" not in missing_podman.stdout
+        ):
+            failures.append("gate did not require podman-e2e.log")
+        shutil.copy2(source / "podman-e2e.log", redirected / "podman-e2e.log")
         with (redirected / "routing-path-sim.log").open("a", encoding="utf-8") as fh:
             fh.write('\nError: any valid prefix is expected rather than "100.x.x.x/24".\n')
         injected = gate(["--evidence", str(redirected)], env)

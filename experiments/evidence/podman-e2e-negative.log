@@ -1,0 +1,51 @@
+# podman isolated smoke test negative evidence (2026-12-24)
+# Method: copy the repository outside the working tree, change the inner container
+# config from capture_ports = [18080] to capture_ports = [18081], and run the same
+# script with the crun 1.21 runtime override. The temporary copy is not committed.
+# Expected: script exits 1 and the direct/fallback/uncaptured assertions fail.
+
+== command: (in temporary copy with capture_ports = [18081]) SP_PODMAN_IMAGE=shadowpass:podman-neg SP_PODMAN_RUNTIME="$HOME/.cache/crun-1.21" bash scripts/podman-e2e.sh ==
+podman version: podman version 5.2.5
+podman runtime override: crun-1.21
+host nft ruleset snapshot: unavailable (read requires CAP_NET_ADMIN)
+host snapshot before: 735144259babc55b395a085497a360a4b0353b2f4b8c5193b070b13557bfdd2e
+PASS image-build
+PASS runtime-probe
+PASS daemon-ready
+PASS nft-table-present
+PASS nft-table-owner-comment
+PASS nft-table-mark-return
+PASS nft-table-redirect
+PASS nft-table-no-udp
+PASS direct-response-body
+FAIL direct-accepted-delta: expected 1, got 0
+FAIL direct-attempts-delta: expected 1, got 0
+FAIL direct-successes-delta: expected 1, got 0
+PASS direct-connect-failures-delta
+PASS direct-fallback-attempts-delta
+PASS direct-proxy-connects-delta
+PASS direct-origin-requests-delta
+FAIL fallback-response-body: expected FALLBACK_OK, got 
+FAIL fallback-accepted-delta: expected 1, got 0
+FAIL fallback-attempts-delta: expected 1, got 0
+FAIL fallback-connect-failures-delta: expected 1, got 0
+FAIL fallback-fallback-attempts-delta: expected 1, got 0
+FAIL fallback-fallback-successes-delta: expected 1, got 0
+FAIL fallback-cache-records-delta: expected 1, got 0
+FAIL fallback-proxy-target-delta: expected 1, got 0
+FAIL fallback-proxy-status: expected 200, got 0
+FAIL fallback-origin-requests-delta: expected 1, got 0
+PASS uncaptured-response-body
+FAIL uncaptured-accepted-delta: expected 0, got 1
+PASS uncaptured-origin-requests-delta
+PASS uncaptured-proxy-connects-delta
+PASS firewall-check-ownership
+PASS firewall-check-priority
+PASS firewall-check-clean
+PASS shutdown-table-removed
+SUMMARY pass=18 fail=14
+FAIL container-scenario: rc=1 container_pass=18 container_fail=14
+host nft ruleset snapshot: unavailable (read requires CAP_NET_ADMIN)
+PASS host-state-unchanged
+PODMAN_E2E FAIL pass=3 fail=1
+exit=1

@@ -131,6 +131,13 @@ shadowpass --config /etc/shadowpass/config.toml firewall remove
 - `firewall install`/`remove` create or remove only the owned table with the configured ownership comment; `install` probes priority, refuses foreign tables, and applies an atomic batch; `remove` is ownership-checked and safe when the table is absent.
 
 ## Firewall / nftables lifecycle
+
+- The table is `inet <table>` (default `shadowpass`) with comment `managed-by=shadowpass`. Only this table is managed; the daemon never flushes the global ruleset.
+- Before replacing or deleting an owned table, the daemon validates its structure (single configured chain with `type nat hook output`, accept policy, expected installed priority, all rules confined to that chain, exact expected rule descriptors after CIDR normalization). External chains/rules, policy/type/hook/priority changes or rule drift produce a structure-mismatch refusal with diagnostics; the table is left untouched. The expected priority is always derived (fixed config value, or auto resolution ignoring the owned table itself) and checked on **both** remove and install/replace paths; a drifted owned table (for example priority `-100` changed externally to `-99`) is refused by `firewall remove` and `firewall install` with the expected/actual priority in the error, leaving the table byte-for-byte unchanged (e2e case 15).
+- First rule is anti-loop: `meta mark 0x5350 counter return` (matches `SO_MARK` set on all daemon upstream sockets). Then UID exclusions, built-in exclusions, custom exclusions, listener/upstream returns, and capture redirect rules to the loopback listener. **Production prerequisite for external proxies**: SO_MARK only covers the daemon's own sockets; an external upstream proxy (e.g. Mihomo) must run under its own UID and that UID must be listed in `firewall.exclude_uids` so proxy node connections emit `meta skuid <uid> counter return` before capture rules and are never redirected back into the listener. This is proven by e2e case 17 (proxy outbound to a captured target is excluded; accepted delta 1, single CONNECT) and a bounded negative proof (without UID exclusion accepted delta 2, would fail case 17). cgroup exclusion is not implemented.
+- Installation/replacement uses a single atomic batch (`delete table` + adds when replacing an owned table, or add-only when missing); read-back verifies ownership, chain priority and the expected rule descriptor sequence. If read-back verification fails, the daemon rolls back by deleting the table it just installed and reports the compound error. On daemon shutdown the table is removed only after structure validation; `deploy/shadowpass.service` also has an ownership/structure-checked `ExecStopPost` best-effort cleanup for abnormal exits.
+- Capture defaults to none; UDP, DNS (port 53), fallback listener traffic, self listener port and the upstream proxy connection are never captured.
+
 ## Run with podman
 
 Build the image and run the rootless isolated smoke test (no host network/nftables changes):
@@ -140,25 +147,24 @@ podman build -f deploy/Containerfile -t shadowpass:local .
 bash scripts/podman-e2e.sh
 ```
 
-The `runtime` stage (default build target) contains `/usr/bin/shadowpass`, `/usr/bin/sp-mock`, `/etc/shadowpass/config.toml` and `nftables`; the `e2e` stage adds `curl`/`python3`/`iproute2` and the in-container scenario. The script runs a `--network=none --cap-add=NET_ADMIN` container with mock origins, the `sp-mock` HTTP CONNECT proxy and the daemon, drives plain `curl` (no `--proxy`) against captured direct/fallback ports, asserts the `inet shadowpass` table, stats deltas and fallback path, and compares read-only host `ip rule`/route/link/addr (and `nft list ruleset` when readable) snapshots before and after. It exits 77 (SKIP) when podman or a working OCI runtime cannot create a container. The reference run reports `SUMMARY pass=32 fail=0` and `PODMAN_E2E OK host_checks=4 container_pass=32 container_fail=0`; see `deploy/podman.md` and `experiments/evidence/podman-e2e.log`.
+The `runtime` stage (default build target) contains `/usr/bin/shadowpass`, `/usr/bin/sp-mock`, `/etc/shadowpass/config.toml` and `nftables`; the `e2e` stage adds `curl`/`python3`/`iproute2` and the in-container scenario. The script runs a `--network=none --cap-add=NET_ADMIN` container with mock origins, the `sp-mock` HTTP CONNECT proxy and the daemon, drives plain `curl` (no `--proxy`) against captured direct/fallback ports, asserts the `inet shadowpass` table, stats deltas and fallback path, and compares read-only host `ip rule`/route/link/addr (and `nft list ruleset` when readable) snapshots before and after. It exits 77 (SKIP) when podman or a working OCI runtime cannot create a container.
 
-Transparent interception of **host** traffic requires rootful podman (a rootless container with `--network=host` lacks `CAP_NET_ADMIN` in the host network namespace):
+**Reference-host note**: the plain `bash scripts/podman-e2e.sh` invocation on the reference host is an honest SKIP (RC=77: the image builds, then the runtime probe fails under the host's crun 1.14.4). The passing container run requires an explicit `SP_PODMAN_RUNTIME` override pointing at a documented crun 1.21 binary (source, sha256 and architecture in `deploy/podman.md`). The passing run reports `SUMMARY pass=32 fail=0`, `host-state-unchanged` and `PODMAN_E2E OK host_checks=4 container_pass=32 container_fail=0`; see `deploy/podman.md` and `experiments/evidence/podman-e2e.log`.
+
+Transparent interception of **host** traffic requires rootful podman: a rootless container with `--network=host` lacks `CAP_NET_ADMIN` in the host network namespace. Rootless and rootful podman use separate image stores by default, so prepare the host config and put the image in rootful storage before starting the container:
 
 ```sh
+sudo install -Dm0644 config/shadowpass.example.toml /etc/shadowpass/config.toml
+sudo podman build -f deploy/Containerfile -t shadowpass:local .
+# or reuse the rootless build: podman save shadowpass:local | sudo podman load
 sudo podman run -d --name shadowpass --network=host --cap-add=NET_ADMIN \
+  --security-opt no-new-privileges \
   -v /etc/shadowpass/config.toml:/etc/shadowpass/config.toml:ro \
   --tmpfs /run/shadowpass:rw,mode=0750 \
   shadowpass:local run
 ```
 
-`meta skuid` rules match host UIDs in the host network namespace, so put the external proxy's host UID in `firewall.exclude_uids`. Host capture and live Mihomo coexistence are not exercised by the test script; see `deploy/podman.md` for details, the `/run/shadowpass` control-socket options, the nftables 1.1.x (Debian trixie) requirement for JSON table comments, and untested items.
-
-
-- The table is `inet <table>` (default `shadowpass`) with comment `managed-by=shadowpass`. Only this table is managed; the daemon never flushes the global ruleset.
-- Before replacing or deleting an owned table, the daemon validates its structure (single configured chain with `type nat hook output`, accept policy, expected installed priority, all rules confined to that chain, exact expected rule descriptors after CIDR normalization). External chains/rules, policy/type/hook/priority changes or rule drift produce a structure-mismatch refusal with diagnostics; the table is left untouched. The expected priority is always derived (fixed config value, or auto resolution ignoring the owned table itself) and checked on **both** remove and install/replace paths; a drifted owned table (for example priority `-100` changed externally to `-99`) is refused by `firewall remove` and `firewall install` with the expected/actual priority in the error, leaving the table byte-for-byte unchanged (e2e case 15).
-- First rule is anti-loop: `meta mark 0x5350 counter return` (matches `SO_MARK` set on all daemon upstream sockets). Then UID exclusions, built-in exclusions, custom exclusions, listener/upstream returns, and capture redirect rules to the loopback listener. **Production prerequisite for external proxies**: SO_MARK only covers the daemon's own sockets; an external upstream proxy (e.g. Mihomo) must run under its own UID and that UID must be listed in `firewall.exclude_uids` so proxy node connections emit `meta skuid <uid> counter return` before capture rules and are never redirected back into the listener. This is proven by e2e case 17 (proxy outbound to a captured target is excluded; accepted delta 1, single CONNECT) and a bounded negative proof (without UID exclusion accepted delta 2, would fail case 17). cgroup exclusion is not implemented.
-- Installation/replacement uses a single atomic batch (`delete table` + adds when replacing an owned table, or add-only when missing); read-back verifies ownership, chain priority and the expected rule descriptor sequence. If read-back verification fails, the daemon rolls back by deleting the table it just installed and reports the compound error. On daemon shutdown the table is removed only after structure validation; `deploy/shadowpass.service` also has an ownership/structure-checked `ExecStopPost` best-effort cleanup for abnormal exits.
-- Capture defaults to none; UDP, DNS (port 53), fallback listener traffic, self listener port and the upstream proxy connection are never captured.
+`meta skuid` rules match host UIDs in the host network namespace, so put the external proxy's host UID in `firewall.exclude_uids`. Host capture and live Mihomo coexistence are not exercised by the test script; see `deploy/podman.md` for the `/run/shadowpass` control-socket options, `shadowpass status`/`stats` access, the nftables 1.1.x (Debian trixie) requirement for JSON table comments, the rootful/rootless image-store caveat, and untested items.
 
 ## Troubleshooting
 

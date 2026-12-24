@@ -87,7 +87,7 @@ host_snapshot() {
   } >"$out" 2>&1
   if nft list ruleset >"$out.nft" 2>/dev/null; then
     echo "## nft ruleset" >>"$out"
-    cat "$out.nft" >>"$out"
+    sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/g' "$out.nft" >>"$out"
     echo "host nft ruleset snapshot: readable" >&2
   else
     echo "## nft ruleset unavailable (read requires CAP_NET_ADMIN)" >>"$out"
