@@ -11,6 +11,7 @@ use tokio::sync::watch;
 use crate::observability::Counters;
 
 const COPY_BUFFER_SIZE: usize = 65_536;
+const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,7 +166,7 @@ where
     let mut c2u_result: Option<Result<u64, RelayError>> = None;
     let mut u2c_result: Option<Result<u64, RelayError>> = None;
 
-    let idle_duration = idle_timeout.filter(|d| !d.is_zero());
+    let mut idle_duration = idle_timeout.filter(|d| !d.is_zero());
     let mut observed_activity = activity.load(Ordering::Relaxed);
     let mut deadline = idle_duration.map(|d| tokio::time::Instant::now() + d);
 
@@ -182,6 +183,11 @@ where
     loop {
         if c2u_result.is_some() && u2c_result.is_some() {
             break;
+        }
+        if idle_duration.is_none() && (c2u_result.is_some() || u2c_result.is_some()) {
+            idle_duration = Some(HALF_CLOSE_IDLE_TIMEOUT);
+            observed_activity = activity.load(Ordering::Relaxed);
+            deadline = Some(tokio::time::Instant::now() + HALF_CLOSE_IDLE_TIMEOUT);
         }
         let idle_sleep = async {
             match deadline {
