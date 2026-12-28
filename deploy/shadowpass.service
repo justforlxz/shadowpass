@@ -8,6 +8,7 @@ Wants=network-online.target
 Type=simple
 User=shadowpass
 Group=shadowpass
+LimitNOFILE=16384:524288
 RuntimeDirectory=shadowpass
 RuntimeDirectoryMode=0750
 ExecStartPre=/usr/bin/shadowpass --config /etc/shadowpass/config.toml check-config
